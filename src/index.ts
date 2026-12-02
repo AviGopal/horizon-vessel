@@ -73,9 +73,11 @@ async function start(): Promise<void> {
       if (!r.ok) await registerWithDiscovery();
     } catch { await registerWithDiscovery(); }
   }, 30_000);
+  const watchTimer = setInterval(() => { runWatch({ write: true }).catch(() => {}); }, 45_000);
+  setTimeout(() => { runWatch({ write: true }).catch(() => {}); }, 10_000);
   const server = Bun.serve({ port: PORT, hostname: HOST, fetch: app.fetch });
   console.log(`[horizon-vessel] listening on ${HOST}:${server.port} (bound=${boundShapes.size})`);
-  const stop = () => { clearInterval(hb); server.stop(true); process.exit(0); };
+  const stop = () => { clearInterval(hb); clearInterval(watchTimer); server.stop(true); process.exit(0); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }
