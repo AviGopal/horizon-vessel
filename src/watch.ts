@@ -60,21 +60,33 @@ function isDrifted(data: unknown): boolean {
 export async function runWatch(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
   const doWrite = pointer.write !== false;
   const ambient = discoverAmbientTargets();
-  const [gRes, hRes, sRes] = await Promise.all([
+  const headRes = await resolveDiscovery({ type: "record_read", head: true });
+  const hb = headRes.body as { at_seq?: unknown; content?: { at_seq?: unknown } } | null;
+  const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
+  const after_seq = Math.max(0, Number.isFinite(head) ? head - 2000 : 0);
+
+  const [gRes, hRes, sRes, fRes] = await Promise.all([
     resolveDiscovery({ type: "record_read", shape: "gap", stored: true }),
-    resolveDiscovery({ type: "record_read", shape: "hop", where: { phase: "ended" } }),
-    resolveDiscovery({ type: "record_read", shape: "selection" }),
+    resolveDiscovery({ type: "record_read", shape: "hop", where: { phase: "ended" }, after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "selection", after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "failure", after_seq }),
   ]);
   const gaps = unwrapRows(gRes.body);
   const endedSels = new Set(unwrapRows(hRes.body).map((h) => String(h.selection_ref ?? "")));
-  const sels = unwrapRows(sRes.body).filter((s) => s.role === "walk" && endedSels.has(s.id)).sort((a, b) => a.seq - b.seq);
+  const failedSels = new Set(unwrapRows(fRes.body).filter((f) => f.role === "walk" && f.kind === undefined).map((f) => String(f.selection_ref ?? "")));
+  const sels = unwrapRows(sRes.body)
+    .filter((s) => s.role === "walk" && endedSels.has(s.id) && !failedSels.has(s.id) && (String(s.a ?? "").startsWith("call/") || String(s.a ?? "").startsWith("run/")))
+    .sort((a, b) => a.seq - b.seq);
 
   const latestGap = new Map<string, Row>();
   for (const g of gaps.filter((r) => typeof r.gap_id === "string").sort((a, b) => a.seq - b.seq)) {
     latestGap.set(String(g.gap_id), g);
   }
-  const selForRoot = (rootId: string, afterSeq: number): Row | undefined =>
-    sels.filter((s) => s.seq > afterSeq && String(s.root) === rootId).at(-1);
+  const selForRoot = (rootId: string, afterSeq: number): Row | undefined => {
+    const matching = sels.filter((s) => s.seq > afterSeq && (String(s.root) === rootId || [s.pool_refs, s.input_refs].flat().map(String).includes(rootId)));
+    const pref = matching.filter((s) => String(s.a) === "call/shape_bind" || String(s.a).startsWith("run/")).at(-1);
+    return pref ?? matching.at(-1);
+  };
 
   let opened = 0;
   let closed = 0;
@@ -89,7 +101,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
         const ok = await writeWalRow({
           shape: "gap", gap_id: gid, status: "open", walkable: true,
           category: "unmodeled_horizon", severity: "medium", target: t.target, kind: t.kind,
-          summary: `Unmodeled ambient ${t.kind} target detected at ${t.target}. Inspect with target_inspect, probe a read driver_spec with target_probe, and bind a verified read shape with shape_bind (and record structural notes in concept-db if useful).`,
+          summary: `Unmodeled ambient ${t.kind} target at ${t.target}. Inspect with target_inspect, probe with target_probe, and bind a verified read shape with shape_bind (using candidate_shape_name and candidate_answer_shape; record reusable notes in concept-db if useful).`,
         }, "detector");
         if (ok) opened++;
       }
@@ -132,7 +144,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       const w = await writeWalRow({
         shape: "gap", gap_id: gid, status: "open", walkable: true,
         category: "horizon_state_drift", severity: "medium", target: b.target, bound_shape: b.shape_name, observed: data,
-        summary: `External target ${b.target} (${b.shape_name}) entered drifted state: ${JSON.stringify(data).slice(0, 400)}. Inspect/reconcile via bound shapes (reading before mutating) so target_watch observes recovery.`,
+        summary: `External target ${b.target} (${b.shape_name}) drifted: ${JSON.stringify(data).slice(0, 400)}. Inspect/reconcile via bound shapes (read before mutating) so target_watch observes recovery.`,
       }, "detector");
       if (w) opened++;
     } else if (ok && !drifted && prev?.status === "open" && doWrite) {

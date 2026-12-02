@@ -1,6 +1,6 @@
 import { EXEC_TIMEOUT_MS, OUTPUT_CAP } from "./config";
 import { checkCliTarget, checkHttpOrTcpTarget, readTcpBanner, runSandboxedCli } from "./ssrf";
-import { inferKind, type TargetKind } from "./inspect";
+import { candidateNamesFor, inferKind, type TargetKind } from "./inspect";
 
 export interface DriverSpec {
   kind: TargetKind;
@@ -13,6 +13,8 @@ export interface DriverSpec {
   response_format?: "json" | "text" | "lines";
   mutates?: boolean;
 }
+
+export const lastProbedSpec = new Map<string, DriverSpec>();
 
 export class FramingError extends Error {
   readonly framingSample: string;
@@ -47,13 +49,16 @@ export async function executeDriver(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const kind = inferKind(target, spec.kind);
   const format = spec.response_format ?? (kind === "http" ? "json" : "text");
+  const names = candidateNamesFor(target);
+  const normalizedSpec: DriverSpec = { ...spec, kind, response_format: format };
 
   if (spec.mutates === true && !allowMutate) {
     const blocked = kind === "cli" ? checkCliTarget(target) : checkHttpOrTcpTarget(target);
     if (blocked) return { status: 403, body: { error: blocked } };
+    lastProbedSpec.set(target, normalizedSpec);
     return {
       status: 200,
-      body: { shape: "probeObservation", ok: true, dry_validated: true, target, driver_spec: { ...spec, kind } },
+      body: { shape: "probeObservation", ok: true, dry_validated: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec },
     };
   }
 
@@ -65,7 +70,8 @@ export async function executeDriver(
       const res = await runSandboxedCli(target, argv);
       if (!res.ok) return { status: 422, body: { error: `cli exited ${res.exit_code}`, stderr: res.stderr, stdout: res.stdout } };
       const parsed = parseResponse(res.stdout, format);
-      return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, exit_code: res.exit_code, sample_output: parsed } };
+      lastProbedSpec.set(target, normalizedSpec);
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, exit_code: res.exit_code, sample_output: parsed } };
     }
 
     if (kind === "tcp") {
@@ -73,7 +79,8 @@ export async function executeDriver(
       const res = await readTcpBanner(target, send);
       if (!res.ok) return { status: 422, body: { error: res.error ?? "tcp probe failed" } };
       const parsed = parseResponse(res.banner, format);
-      return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, sample_output: parsed } };
+      lastProbedSpec.set(target, normalizedSpec);
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, sample_output: parsed } };
     }
 
     const blocked = checkHttpOrTcpTarget(target);
@@ -94,7 +101,8 @@ export async function executeDriver(
     const raw = (await r.text()).slice(0, OUTPUT_CAP);
     if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw } };
     const parsed = parseResponse(raw, format);
-    return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, http_status: r.status, sample_output: parsed } };
+    lastProbedSpec.set(target, normalizedSpec);
+    return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, http_status: r.status, sample_output: parsed } };
   } catch (err) {
     if (err instanceof FramingError) {
       return { status: 422, body: { error: err.message, class: "unsupported_response_framing", framing_sample: err.framingSample } };

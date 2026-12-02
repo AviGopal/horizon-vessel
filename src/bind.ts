@@ -1,5 +1,5 @@
 import { DISCOVERY_ENDPOINT, METABOB_API_KEY, VESSEL_ENDPOINT, VESSEL_ID } from "./config";
-import { executeDriver, type DriverSpec } from "./probe";
+import { executeDriver, lastProbedSpec, type DriverSpec } from "./probe";
 
 export interface BoundShape {
   shape_name: string;
@@ -56,8 +56,8 @@ export function buildRegistrationPayload(): Record<string, unknown> {
       properties: { target: { type: "string", minLength: 1 }, driver_spec: { type: "object" }, sample_args: { type: "object" } },
     },
     shape_bind: {
-      type: "object", required: ["shape_name", "answer_shape", "target", "driver_spec"],
-      description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL.",
+      type: "object", required: ["shape_name", "answer_shape", "target"],
+      description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
       properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, driver_spec: { type: "object" }, input_schema: { type: "object" }, sample_args: { type: "object" }, description: { type: "string" } },
     },
     target_watch: {
@@ -133,30 +133,27 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   const name = typeof pointer.shape_name === "string" ? pointer.shape_name.trim() : "";
   const ans = typeof pointer.answer_shape === "string" ? pointer.answer_shape.trim() : "";
   const target = typeof pointer.target === "string" ? pointer.target.trim() : "";
-  const spec = pointer.driver_spec;
+  const rawSpec = pointer.driver_spec ?? lastProbedSpec.get(target);
   if (!/^[a-z][A-Za-z0-9_]{2,48}$/.test(name) || RESERVED.has(name)) {
     return { status: 400, body: { error: `invalid or reserved shape_name: ${name}` } };
   }
-  if (!ans || !target || typeof spec !== "object" || spec === null || Array.isArray(spec)) {
-    return { status: 400, body: { error: "answer_shape, target, and driver_spec are required" } };
+  if (!ans || !target || typeof rawSpec !== "object" || rawSpec === null || Array.isArray(rawSpec)) {
+    return { status: 422, body: { error: "answer_shape, target, and verified driver_spec (or prior target_probe) are required" } };
   }
+  const spec = rawSpec as DriverSpec;
   const inputSchema = pointer.input_schema && typeof pointer.input_schema === "object" && !Array.isArray(pointer.input_schema)
     ? (pointer.input_schema as Record<string, unknown>) : { type: "object", properties: {} };
   if (JSON.stringify(inputSchema).length > 4096) return { status: 400, body: { error: "input_schema exceeds 4096 bytes" } };
   const sample = pointer.sample_args && typeof pointer.sample_args === "object" && !Array.isArray(pointer.sample_args)
     ? (pointer.sample_args as Record<string, unknown>) : Object.create(null);
 
-  const probe = await executeDriver(target, spec as DriverSpec, sample, false);
+  const probe = await executeDriver(target, spec, sample, false);
   if (probe.status !== 200 || probe.body.ok !== true) {
     return { status: 422, body: { error: "shape_bind requires passing target_probe verification", probe: probe.body } };
   }
   const entry: BoundShape = {
-    shape_name: name,
-    answer_shape: ans,
-    target,
-    driver_spec: spec as DriverSpec,
-    input_schema: inputSchema,
-    mutates: (spec as DriverSpec).mutates === true,
+    shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
+    mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? pointer.description : `Bound ${name} for ${target}`,
   };
   boundShapes.set(name, entry);
