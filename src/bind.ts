@@ -50,14 +50,38 @@ export function buildRegistrationPayload(): Record<string, unknown> {
       properties: { target: { type: "string", minLength: 1 }, kind: { enum: ["http", "cli", "tcp"] }, path: { type: "string" }, args: { type: "array", items: { type: "string" } }, send: { type: "string" } },
     },
     target_probe: {
-      type: "object", required: ["target", "driver_spec"],
+      type: "object", required: ["target", "driver_spec"], additionalProperties: false,
       description: "Empirically probe a candidate driver_spec against an external target read-only.",
-      properties: { target: { type: "string", minLength: 1 }, driver_spec: { type: "object" }, sample_args: { type: "object" } },
+      properties: { target: { type: "string", minLength: 1 }, driver_spec: {
+        type: "object", required: ["kind"], additionalProperties: false,
+        properties: {
+          kind: { enum: ["http", "cli", "tcp"] },
+          method: { type: "string" },
+          path_template: { type: "string" },
+          argv_template: { type: "array", items: { type: "string" } },
+          send_template: { type: "string" },
+          body_template: { type: "string" },
+          response_format: { enum: ["json", "text", "lines"] },
+          mutates: { type: "boolean" },
+        },
+      } },
     },
     shape_bind: {
-      type: "object", required: ["shape_name", "answer_shape", "target"],
+      type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
-      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, driver_spec: { type: "object" }, input_schema: { type: "object" }, sample_args: { type: "object" }, description: { type: "string" } },
+      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, driver_spec: {
+        type: "object", required: ["kind"], additionalProperties: false,
+        properties: {
+          kind: { enum: ["http", "cli", "tcp"] },
+          method: { type: "string" },
+          path_template: { type: "string" },
+          argv_template: { type: "array", items: { type: "string" } },
+          send_template: { type: "string" },
+          body_template: { type: "string" },
+          response_format: { enum: ["json", "text", "lines"] },
+          mutates: { type: "boolean" },
+        },
+      } },
     },
     target_watch: {
       type: "object",

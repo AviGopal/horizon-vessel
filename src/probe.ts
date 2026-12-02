@@ -6,9 +6,11 @@ export interface DriverSpec {
   kind: TargetKind;
   method?: string;
   path_template?: string;
+  path?: string;
   headers?: Record<string, string>;
   body_template?: string;
   argv_template?: string[];
+  args?: string[];
   send_template?: string;
   response_format?: "json" | "text" | "lines";
   mutates?: boolean;
@@ -66,7 +68,8 @@ export async function executeDriver(
     if (kind === "cli") {
       const blocked = checkCliTarget(target);
       if (blocked) return { status: 403, body: { error: blocked } };
-      const argv = Array.isArray(spec.argv_template) ? spec.argv_template.map((a) => interpolate(String(a), args)) : ["--help"];
+      const rawArgv = Array.isArray(spec.argv_template) ? spec.argv_template : Array.isArray(spec.args) ? spec.args : ["--help"];
+      const argv = rawArgv.map((a) => interpolate(String(a), args));
       const res = await runSandboxedCli(target, argv);
       if (!res.ok) return { status: 422, body: { error: `cli exited ${res.exit_code}`, stderr: res.stderr, stdout: res.stdout } };
       const parsed = parseResponse(res.stdout, format);
@@ -86,7 +89,8 @@ export async function executeDriver(
     const blocked = checkHttpOrTcpTarget(target);
     if (blocked) return { status: 403, body: { error: blocked } };
     const method = (spec.method ?? (spec.mutates ? "POST" : "GET")).toUpperCase();
-    const path = spec.path_template ? interpolate(spec.path_template, args) : "/";
+    const rawPath = spec.path_template ?? spec.path;
+    const path = rawPath ? interpolate(rawPath, args) : "/";
     const url = new URL(path, target).href;
     const headers: Record<string, string> = Object.create(null);
     if (spec.headers && typeof spec.headers === "object" && !Array.isArray(spec.headers)) {

@@ -52,3 +52,11 @@ describe("horizon-vessel core", () => {
     expect(extractPointer({ pointer: { type: "target_inspect", target: "http://127.0.0.1:9410" } })?.shape).toBe("target_inspect");
   });
 });
+
+test("buildRegistrationPayload enforces canonical driver_spec schema without free prose", async () => {
+  const { buildRegistrationPayload } = await import("../src/bind");
+  const reg = buildRegistrationPayload() as { shape_inputs: Record<string, any> };
+  expect(reg.shape_inputs.target_probe.additionalProperties).toBe(false);
+  expect(reg.shape_inputs.target_probe.properties.driver_spec.additionalProperties).toBe(false);
+  expect(reg.shape_inputs.shape_bind.properties.description).toBeUndefined();
+});
