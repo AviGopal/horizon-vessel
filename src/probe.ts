@@ -1,0 +1,115 @@
+import { EXEC_TIMEOUT_MS, OUTPUT_CAP } from "./config";
+import { checkCliTarget, checkHttpOrTcpTarget, readTcpBanner, runSandboxedCli } from "./ssrf";
+import { inferKind, type TargetKind } from "./inspect";
+
+export interface DriverSpec {
+  kind: TargetKind;
+  method?: string;
+  path_template?: string;
+  headers?: Record<string, string>;
+  body_template?: string;
+  argv_template?: string[];
+  send_template?: string;
+  response_format?: "json" | "text" | "lines";
+  mutates?: boolean;
+}
+
+export class FramingError extends Error {
+  readonly framingSample: string;
+  constructor(msg: string, sample: string) {
+    super(msg);
+    this.framingSample = sample;
+  }
+}
+
+export function interpolate(tpl: string, args: Record<string, unknown>): string {
+  return tpl.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_m, k: string) => {
+    const v = Object.hasOwn(args, k) ? args[k] : "";
+    return v === undefined || v === null ? "" : String(v);
+  });
+}
+
+export function parseResponse(raw: string, format: "json" | "text" | "lines"): unknown {
+  if (format === "text") return raw;
+  if (format === "lines") return raw.split(/\r?\n/).filter((l) => l.length > 0);
+  try {
+    return JSON.parse(raw.trim());
+  } catch {
+    throw new FramingError("target_probe JSON parse failed on framed response", raw.slice(0, 240));
+  }
+}
+
+export async function executeDriver(
+  target: string,
+  spec: DriverSpec,
+  args: Record<string, unknown>,
+  allowMutate: boolean,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const kind = inferKind(target, spec.kind);
+  const format = spec.response_format ?? (kind === "http" ? "json" : "text");
+
+  if (spec.mutates === true && !allowMutate) {
+    const blocked = kind === "cli" ? checkCliTarget(target) : checkHttpOrTcpTarget(target);
+    if (blocked) return { status: 403, body: { error: blocked } };
+    return {
+      status: 200,
+      body: { shape: "probeObservation", ok: true, dry_validated: true, target, driver_spec: { ...spec, kind } },
+    };
+  }
+
+  try {
+    if (kind === "cli") {
+      const blocked = checkCliTarget(target);
+      if (blocked) return { status: 403, body: { error: blocked } };
+      const argv = Array.isArray(spec.argv_template) ? spec.argv_template.map((a) => interpolate(String(a), args)) : ["--help"];
+      const res = await runSandboxedCli(target, argv);
+      if (!res.ok) return { status: 422, body: { error: `cli exited ${res.exit_code}`, stderr: res.stderr, stdout: res.stdout } };
+      const parsed = parseResponse(res.stdout, format);
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, exit_code: res.exit_code, sample_output: parsed } };
+    }
+
+    if (kind === "tcp") {
+      const send = spec.send_template ? interpolate(spec.send_template, args) : undefined;
+      const res = await readTcpBanner(target, send);
+      if (!res.ok) return { status: 422, body: { error: res.error ?? "tcp probe failed" } };
+      const parsed = parseResponse(res.banner, format);
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, sample_output: parsed } };
+    }
+
+    const blocked = checkHttpOrTcpTarget(target);
+    if (blocked) return { status: 403, body: { error: blocked } };
+    const method = (spec.method ?? (spec.mutates ? "POST" : "GET")).toUpperCase();
+    const path = spec.path_template ? interpolate(spec.path_template, args) : "/";
+    const url = new URL(path, target).href;
+    const headers: Record<string, string> = Object.create(null);
+    if (spec.headers && typeof spec.headers === "object" && !Array.isArray(spec.headers)) {
+      for (const [k, v] of Object.entries(spec.headers)) headers[k] = interpolate(String(v), args);
+    }
+    let body: string | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      body = spec.body_template ? interpolate(spec.body_template, args) : JSON.stringify(args);
+      if (!headers["content-type"] && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+    }
+    const r = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
+    const raw = (await r.text()).slice(0, OUTPUT_CAP);
+    if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw } };
+    const parsed = parseResponse(raw, format);
+    return { status: 200, body: { shape: "probeObservation", ok: true, target, driver_spec: { ...spec, kind }, http_status: r.status, sample_output: parsed } };
+  } catch (err) {
+    if (err instanceof FramingError) {
+      return { status: 422, body: { error: err.message, class: "unsupported_response_framing", framing_sample: err.framingSample } };
+    }
+    return { status: 422, body: { error: `probe failed: ${String(err)}` } };
+  }
+}
+
+export async function probeTarget(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  const target = typeof pointer.target === "string" ? pointer.target.trim() : "";
+  const spec = pointer.driver_spec;
+  if (!target || typeof spec !== "object" || spec === null || Array.isArray(spec)) {
+    return { status: 400, body: { error: "target and driver_spec object are required" } };
+  }
+  const sample = pointer.sample_args && typeof pointer.sample_args === "object" && !Array.isArray(pointer.sample_args)
+    ? (pointer.sample_args as Record<string, unknown>) : Object.create(null);
+  return executeDriver(target, spec as DriverSpec, sample, false);
+}

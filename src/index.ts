@@ -1,0 +1,83 @@
+import { Hono } from "hono";
+import { DISCOVERY_ENDPOINT, HOST, METABOB_API_KEY, PORT, VESSEL_ID } from "./config";
+import { inspectTarget } from "./inspect";
+import { probeTarget } from "./probe";
+import { bindShape, boundShapes, executeBoundShape, observedTargets, registerWithDiscovery, replayBoundShapes } from "./bind";
+import { runWatch } from "./watch";
+
+export const app = new Hono();
+
+export function extractPointer(body: unknown): { shape: string; pointer: Record<string, unknown> } | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+  const b = body as Record<string, unknown>;
+  const imp = b.impulse && typeof b.impulse === "object" && !Array.isArray(b.impulse)
+    ? (b.impulse as Record<string, unknown>) : undefined;
+  const raw = imp?.pointer ?? b.pointer ?? b;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const pointer = raw as Record<string, unknown>;
+  const shape = typeof pointer.type === "string" && pointer.type
+    ? pointer.type : typeof b.shape === "string" && b.shape ? b.shape : "";
+  return shape ? { shape, pointer } : null;
+}
+
+app.get("/health", (c) => c.json({
+  status: "healthy",
+  service: "horizon-vessel",
+  vessel_id: VESSEL_ID,
+  bound_shapes: boundShapes.size,
+  timestamp: new Date().toISOString(),
+}));
+
+app.post("/resolve", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const env = extractPointer(body);
+  if (!env) return c.json({ error: "Missing pointer.type" }, 400);
+  const { shape, pointer } = env;
+
+  if (shape === "target_inspect") {
+    const out = await inspectTarget(pointer);
+    if (out.status === 200 && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
+    return c.json(out.body, out.status as 200);
+  }
+  if (shape === "target_probe") {
+    const out = await probeTarget(pointer);
+    if (out.status === 200 && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
+    return c.json(out.body, out.status as 200);
+  }
+  if (shape === "shape_bind") {
+    const out = await bindShape(pointer);
+    return c.json(out.body, out.status as 200);
+  }
+  if (shape === "target_watch") {
+    const out = await runWatch(pointer);
+    return c.json(out.body, out.status as 200);
+  }
+  if (boundShapes.has(shape)) {
+    const out = await executeBoundShape(shape, pointer);
+    return c.json(out.body, out.status as 200);
+  }
+  return c.json({ error: `Unsupported shape: ${shape}` }, 400);
+});
+
+async function start(): Promise<void> {
+  await replayBoundShapes();
+  await registerWithDiscovery();
+  const hb = setInterval(async () => {
+    const headers: Record<string, string> = Object.create(null);
+    headers["Content-Type"] = "application/json";
+    if (METABOB_API_KEY) headers["Authorization"] = `ApiKey ${METABOB_API_KEY}`;
+    try {
+      const r = await fetch(`${DISCOVERY_ENDPOINT}/heartbeat`, {
+        method: "POST", headers, body: JSON.stringify({ vesselId: VESSEL_ID }), signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) await registerWithDiscovery();
+    } catch { await registerWithDiscovery(); }
+  }, 30_000);
+  const server = Bun.serve({ port: PORT, hostname: HOST, fetch: app.fetch });
+  console.log(`[horizon-vessel] listening on ${HOST}:${server.port} (bound=${boundShapes.size})`);
+  const stop = () => { clearInterval(hb); server.stop(true); process.exit(0); };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
+
+if (import.meta.main) start();
