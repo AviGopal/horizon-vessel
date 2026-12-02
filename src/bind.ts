@@ -9,6 +9,7 @@ export interface BoundShape {
   input_schema: Record<string, unknown>;
   mutates: boolean;
   description: string;
+  bind_selection_ref?: string;
 }
 
 const RESERVED = new Set([
@@ -16,6 +17,7 @@ const RESERVED = new Set([
   "record_read", "record_write", "world_changed", "gap", "outcome", "answer", "request", "due",
   "selection", "hop", "failure", "activity_template", "shape_schema", "requires", "rhythm", "credits",
 ]);
+const TRANSPORT_KEYS = new Set(["type", "call_id", "input_refs", "selection_ref", "vessel_id", "target_vessel_id"]);
 
 export const boundShapes = new Map<string, BoundShape>();
 export const observedTargets = new Set<string>();
@@ -26,10 +28,7 @@ export async function resolveDiscovery(pointer: Record<string, unknown>): Promis
   if (METABOB_API_KEY) headers["Authorization"] = `ApiKey ${METABOB_API_KEY}`;
   try {
     const r = await fetch(`${DISCOVERY_ENDPOINT}/resolve`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ pointer }),
-      signal: AbortSignal.timeout(10_000),
+      method: "POST", headers, body: JSON.stringify({ pointer }), signal: AbortSignal.timeout(10_000),
     });
     const body = await r.json().catch(() => null);
     return { ok: r.ok, status: r.status, body };
@@ -67,29 +66,17 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     },
   };
   const shape_answers: Record<string, string> = {
-    target_inspect: "targetDescriptor",
-    target_probe: "probeObservation",
-    shape_bind: "boundShape",
-    target_watch: "watchState",
+    target_inspect: "targetDescriptor", target_probe: "probeObservation", shape_bind: "boundShape", target_watch: "watchState",
   };
   for (const b of boundShapes.values()) {
     shape_inputs[b.shape_name] = b.input_schema;
     shape_answers[b.shape_name] = b.answer_shape;
   }
   return {
-    vesselId: VESSEL_ID,
-    vesselName: "horizon-vessel",
-    version: "0.1.0",
-    endpoint: VESSEL_ENDPOINT,
-    protocol: "http",
-    shapes: Object.keys(shape_inputs),
-    shape_inputs,
-    shape_answers,
-    resolve_endpoint: "/resolve",
-    resolve_request_format: "pointer",
-    resolve_timeout_ms: 15_000,
-    auth_scheme: "ApiKey",
-    systemVessel: true,
+    vesselId: VESSEL_ID, vesselName: "horizon-vessel", version: "0.1.0", endpoint: VESSEL_ENDPOINT,
+    protocol: "http", shapes: Object.keys(shape_inputs), shape_inputs, shape_answers,
+    resolve_endpoint: "/resolve", resolve_request_format: "pointer", resolve_timeout_ms: 15_000,
+    auth_scheme: "ApiKey", systemVessel: true,
   };
 }
 
@@ -99,15 +86,10 @@ export async function registerWithDiscovery(): Promise<boolean> {
   if (METABOB_API_KEY) headers["Authorization"] = `ApiKey ${METABOB_API_KEY}`;
   try {
     const r = await fetch(`${DISCOVERY_ENDPOINT}/register`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(buildRegistrationPayload()),
-      signal: AbortSignal.timeout(5000),
+      method: "POST", headers, body: JSON.stringify(buildRegistrationPayload()), signal: AbortSignal.timeout(5000),
     });
     return r.ok;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 export async function replayBoundShapes(): Promise<number> {
@@ -123,6 +105,7 @@ export async function replayBoundShapes(): Promise<number> {
         input_schema: (raw.input_schema && typeof raw.input_schema === "object" ? raw.input_schema : { type: "object", properties: {} }) as Record<string, unknown>,
         mutates: raw.mutates === true,
         description: typeof raw.description === "string" ? raw.description : "",
+        ...(typeof raw.bind_selection_ref === "string" ? { bind_selection_ref: raw.bind_selection_ref } : {}),
       });
     }
   }
@@ -151,10 +134,12 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   if (probe.status !== 200 || probe.body.ok !== true) {
     return { status: 422, body: { error: "shape_bind requires passing target_probe verification", probe: probe.body } };
   }
+  const bindSelRef = typeof pointer.selection_ref === "string" && pointer.selection_ref ? pointer.selection_ref : undefined;
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
     mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? pointer.description : `Bound ${name} for ${target}`,
+    ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
   };
   boundShapes.set(name, entry);
   if (!entry.mutates) observedTargets.add(target);
@@ -169,7 +154,8 @@ export async function executeBoundShape(name: string, pointer: Record<string, un
   if (b.mutates && !observedTargets.has(b.target)) {
     return { status: 422, body: { error: `mutating bound shape ${name} requires a prior read or probe observation on ${b.target}`, class: "read_before_mutate" } };
   }
-  const { type: _t, ...args } = pointer;
+  const args: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(pointer)) if (!TRANSPORT_KEYS.has(k)) args[k] = v;
   const res = await executeDriver(b.target, b.driver_spec, args, b.mutates);
   if (res.status !== 200) return res;
   if (!b.mutates) observedTargets.add(b.target);

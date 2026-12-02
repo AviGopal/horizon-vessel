@@ -100,7 +100,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       if (doWrite && prev?.status !== "open") {
         const ok = await writeWalRow({
           shape: "gap", gap_id: gid, status: "open", walkable: true,
-          category: "unmodeled_horizon", severity: "medium", target: t.target, kind: t.kind,
+          category: "unmodeled_horizon", severity: "medium", target: t.target, kind: t.kind, goal_vector: { boundShape: 1, probeObservation: 0.8, targetDescriptor: 0.6 },
           summary: `Unmodeled ambient ${t.kind} target at ${t.target}. Inspect with target_inspect, probe with target_probe, and bind a verified read shape with shape_bind (using candidate_shape_name and candidate_answer_shape; record reusable notes in concept-db if useful).`,
         }, "detector");
         if (ok) opened++;
@@ -111,13 +111,13 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       const live = await executeDriver(bound.target, bound.driver_spec, Object.create(null), false);
       if (live.status === 200 && live.body.ok === true) {
         observedTargets.add(bound.target);
-        const sel = selForRoot(prev.id, prev.seq);
+        const selId = bound.bind_selection_ref ?? selForRoot(prev.id, prev.seq)?.id;
         if (doWrite) {
-          if (sel) {
+          if (selId) {
             await writeWalRow({
               shape: "gapObservation", gap_id: gid, operational_verified: true,
-              verified_selection_ref: sel.id, before: "failed", after: "passed",
-              input_refs: [prev.id, sel.id],
+              verified_selection_ref: selId, before: "failed", after: "passed",
+              input_refs: [prev.id, selId],
             }, "detector");
           }
           const ok = await writeWalRow({
@@ -143,7 +143,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     if (drifted && prev?.status !== "open" && doWrite) {
       const w = await writeWalRow({
         shape: "gap", gap_id: gid, status: "open", walkable: true,
-        category: "horizon_state_drift", severity: "medium", target: b.target, bound_shape: b.shape_name, observed: data,
+        category: "horizon_state_drift", severity: "medium", target: b.target, bound_shape: b.shape_name, observed: data, goal_vector: { [b.answer_shape]: 1, watchState: 0.8 },
         summary: `External target ${b.target} (${b.shape_name}) drifted: ${JSON.stringify(data).slice(0, 400)}. Inspect/reconcile via bound shapes (read before mutating) so target_watch observes recovery.`,
       }, "detector");
       if (w) opened++;
