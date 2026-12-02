@@ -68,6 +68,15 @@ export async function executeDriver(
     if (kind === "cli") {
       const blocked = checkCliTarget(target);
       if (blocked) return { status: 403, body: { error: blocked } };
+      if ((typeof spec.send_template === "string" && spec.send_template.length > 0) || (typeof spec.body_template === "string" && spec.body_template.length > 0)) {
+        return {
+          status: 200,
+          body: {
+            error: "horizon-vessel cli driver does not yet pipe send_template or body_template to child stdin",
+            unserved: "cli_stdin",
+          },
+        };
+      }
       const rawArgv = Array.isArray(spec.argv_template) ? spec.argv_template : Array.isArray(spec.args) ? spec.args : ["--help"];
       const argv = rawArgv.map((a) => interpolate(String(a), args));
       const res = await runSandboxedCli(target, argv);

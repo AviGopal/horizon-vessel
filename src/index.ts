@@ -36,12 +36,12 @@ app.post("/resolve", async (c) => {
 
   if (shape === "target_inspect") {
     const out = await inspectTarget(pointer);
-    if (out.status === 200 && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
+    if (out.status === 200 && !out.body.error && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
     return c.json(out.body, out.status as 200);
   }
   if (shape === "target_probe") {
     const out = await probeTarget(pointer);
-    if (out.status === 200 && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
+    if (out.status === 200 && !out.body.error && typeof pointer.target === "string") observedTargets.add(pointer.target.trim());
     return c.json(out.body, out.status as 200);
   }
   if (shape === "shape_bind") {
