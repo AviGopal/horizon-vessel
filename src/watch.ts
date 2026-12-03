@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { HORIZON_BIN_DIR } from "./config";
 import { boundShapes, observedTargets, resolveDiscovery, writeWalRow } from "./bind";
 import { executeDriver } from "./probe";
+import { verifyServedCapabilities } from "./capabilities";
 
 type Row = Record<string, unknown> & { id: string; seq: number; shape: string };
 const SKIP_PORTS = new Set([22, 6379, 8000]);
@@ -59,6 +60,7 @@ function isDrifted(data: unknown): boolean {
 
 export async function runWatch(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
   const doWrite = pointer.write !== false;
+  if (doWrite) await verifyServedCapabilities().catch(() => {});
   const ambient = discoverAmbientTargets();
   const headRes = await resolveDiscovery({ type: "record_read", head: true });
   const hb = headRes.body as { at_seq?: unknown; content?: { at_seq?: unknown } } | null;

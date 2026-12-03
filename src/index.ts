@@ -4,6 +4,7 @@ import { inspectTarget } from "./inspect";
 import { probeTarget } from "./probe";
 import { bindShape, boundShapes, executeBoundShape, observedTargets, registerWithDiscovery, replayBoundShapes } from "./bind";
 import { runWatch } from "./watch";
+import { verifyServedCapabilities } from "./capabilities";
 
 export const app = new Hono();
 
@@ -62,6 +63,7 @@ app.post("/resolve", async (c) => {
 async function start(): Promise<void> {
   await replayBoundShapes();
   await registerWithDiscovery();
+  void verifyServedCapabilities().catch(() => {});
   const hb = setInterval(async () => {
     const headers: Record<string, string> = Object.create(null);
     headers["Content-Type"] = "application/json";
