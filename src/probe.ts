@@ -110,8 +110,37 @@ export async function executeDriver(
       body = spec.body_template ? interpolate(spec.body_template, args) : JSON.stringify(args);
       if (!headers["content-type"] && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
     }
-    const r = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
-    const raw = (await r.text()).slice(0, OUTPUT_CAP);
+    const fetchOnce = (hs: Record<string, string>) =>
+      fetch(url, { method, headers: hs, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
+    let r = await fetchOnce(headers);
+    let raw = (await r.text()).slice(0, OUTPUT_CAP);
+    if (r.status === 406) {
+      let requiredHeader: Record<string, string> | null = null;
+      try {
+        const hint = JSON.parse(raw) as { error?: unknown; required_header?: unknown };
+        if (
+          hint && typeof hint === "object" &&
+          typeof hint.error === "string" && hint.error === "missing_required_header" &&
+          typeof hint.required_header === "string"
+        ) {
+          const sep = hint.required_header.indexOf(":");
+          if (sep > 0) {
+            const name = hint.required_header.slice(0, sep).trim();
+            const value = hint.required_header.slice(sep + 1).trim();
+            const alreadySent = Object.keys(headers).some((k) => k.toLowerCase() === name.toLowerCase());
+            if (name && value && !alreadySent) requiredHeader = { [name]: value };
+          }
+        }
+      } catch {
+        requiredHeader = null;
+      }
+      if (requiredHeader) {
+        Object.assign(headers, requiredHeader);
+        normalizedSpec.headers = { ...headers };
+        r = await fetchOnce(headers);
+        raw = (await r.text()).slice(0, OUTPUT_CAP);
+      }
+    }
     if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw } };
     const parsed = parseResponse(raw, format);
     lastProbedSpec.set(target, normalizedSpec);
