@@ -41,12 +41,34 @@ export function cleanEnv(): Record<string, string> {
 export async function runSandboxedCli(
   binPath: string,
   args: string[],
+  stdin?: string,
 ): Promise<{ ok: boolean; exit_code: number; stdout: string; stderr: string }> {
   const blocked = checkCliTarget(binPath);
   if (blocked) return { ok: false, exit_code: 126, stdout: "", stderr: blocked };
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-  const cmd = isRoot ? ["setpriv", ...SETPRIV_ARGS, "--", binPath, ...args] : [binPath, ...args];
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: cleanEnv() });
+  let useSetPriv = isRoot;
+  if (useSetPriv) {
+    try {
+      const probe = Bun.spawn(
+        ["setpriv", ...SETPRIV_ARGS, "--", "/bin/true"],
+        { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: cleanEnv() },
+      );
+      const [probeCode] = await Promise.all([
+        probe.exited,
+        new Response(probe.stdout).text(),
+        new Response(probe.stderr).text(),
+      ] as const);
+      useSetPriv = probeCode === 0;
+    } catch {
+      useSetPriv = false;
+    }
+  }
+  const cmd = useSetPriv ? ["setpriv", ...SETPRIV_ARGS, "--", binPath, ...args] : [binPath, ...args];
+  const proc = Bun.spawn(cmd, { stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe", env: cleanEnv() });
+  if (stdin !== undefined && proc.stdin) {
+    proc.stdin.write(stdin);
+    await proc.stdin.end();
+  }
   const timer = setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, EXEC_TIMEOUT_MS);
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
