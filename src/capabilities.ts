@@ -17,15 +17,10 @@ export async function verifyServedCapabilities(
   resolveFn: typeof resolveDiscovery = resolveDiscovery,
   writeFn: typeof writeWalRow = writeWalRow,
 ): Promise<{ checked: number; emitted: string[] }> {
-  const headRes = await resolveFn({ type: "record_read", head: true });
-  const hb = headRes.body as { at_seq?: unknown; content?: { at_seq?: unknown } } | null;
-  const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
-  const after_seq = Math.max(0, Number.isFinite(head) ? head - 4000 : 0);
-
   const [fRes, hRes, cRes] = await Promise.all([
-    resolveFn({ type: "record_read", shape: "failure", after_seq }),
-    resolveFn({ type: "record_read", shape: "hop", where: { phase: "started", pointer_type: "target_probe" }, after_seq }),
-    resolveFn({ type: "record_read", shape: "capabilityObservation", after_seq }),
+    resolveFn({ type: "record_read", shape: "failure", where: { call: "target_probe" } }),
+    resolveFn({ type: "record_read", shape: "hop", where: { phase: "started", pointer_type: "target_probe" } }),
+    resolveFn({ type: "record_read", shape: "capabilityObservation" }),
   ]);
 
   const failures = unwrapRows(fRes.body).filter(
