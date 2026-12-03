@@ -148,6 +148,7 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
     return { status: 422, body: { error: "answer_shape, target, and verified driver_spec (or prior target_probe) are required" } };
   }
   const spec = rawSpec as DriverSpec;
+  if (spec.mutates === true && !observedTargets.has(target)) return { status: 422, body: { error: "read-before-mutate: observe target via target_inspect or non-mutating target_probe before binding a mutating shape" } };
   const inputSchema = pointer.input_schema && typeof pointer.input_schema === "object" && !Array.isArray(pointer.input_schema)
     ? (pointer.input_schema as Record<string, unknown>) : { type: "object", properties: {} };
   if (JSON.stringify(inputSchema).length > 4096) return { status: 400, body: { error: "input_schema exceeds 4096 bytes" } };
