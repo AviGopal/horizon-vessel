@@ -29,7 +29,7 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
 
   if (kind === "cli") {
     const blocked = checkCliTarget(target);
-    if (blocked) return { status: 403, body: { error: blocked } };
+    if (blocked) return { status: 422, body: { error: blocked } };
     const args = Array.isArray(pointer.args) ? pointer.args.map(String) : ["--help"];
     const res = await runSandboxedCli(target, args);
     const hasStatusJson = res.stdout.includes("--status-json");
@@ -47,7 +47,7 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
   if (kind === "tcp") {
     const send = typeof pointer.send === "string" ? pointer.send : undefined;
     const res = await readTcpBanner(target, send);
-    if (!res.ok && res.error?.startsWith("refusing")) return { status: 403, body: { error: res.error } };
+    if (!res.ok && res.error?.startsWith("refusing")) return { status: 422, body: { error: res.error } };
     return {
       status: 200,
       body: {
@@ -58,7 +58,7 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
   }
 
   const blocked = checkHttpOrTcpTarget(target);
-  if (blocked) return { status: 403, body: { error: blocked } };
+  if (blocked) return { status: 422, body: { error: blocked } };
   const path = typeof pointer.path === "string" ? pointer.path : "";
   const url = path ? new URL(path, target).href : target;
   try {
@@ -86,6 +86,6 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
       },
     };
   } catch (err) {
-    return { status: 502, body: { error: `http inspect failed: ${String(err)}` } };
+    return { status: 422, body: { error: `http inspect failed: ${String(err)}` } };
   }
 }

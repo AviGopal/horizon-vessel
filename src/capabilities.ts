@@ -52,8 +52,9 @@ export async function verifyServedCapabilities(
     const spec = args?.driver_spec && typeof args.driver_spec === "object" && !Array.isArray(args.driver_spec) ? (args.driver_spec as DriverSpec) : undefined;
     if (!target || !spec || spec.mutates === true) continue;
     checked++;
-    const live = await execFn(target, spec, Object.create(null), false).catch(() => ({ status: 500, body: { error: "probe_threw" } }));
-    if (live.status === 200 && live.body.ok === true && live.body.unserved === undefined) {
+    const live = await execFn(target, spec, Object.create(null), false).catch(() => ({ status: 500, body: { error: "probe_threw" } as Record<string, unknown> }));
+    const liveBody = live.body as Record<string, unknown>;
+    if (live.status === 200 && liveBody.ok === true && liveBody.unserved === undefined) {
       const ok = await writeFn(
         { shape: "capabilityObservation", vessel_id: VESSEL_ID, served: cap, verified_target: target, input_refs: [f.id] },
         "detector",

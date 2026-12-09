@@ -52,7 +52,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     target_probe: {
       type: "object", required: ["target", "driver_spec"], additionalProperties: false,
       description: "Empirically probe a candidate driver_spec against an external target read-only.",
-      properties: { target: { type: "string", minLength: 1 }, driver_spec: {
+      properties: { target: { type: "string", minLength: 1 }, sample_args: { type: "object" }, driver_spec: {
         type: "object", required: ["kind"], additionalProperties: false,
         properties: {
           kind: { enum: ["http", "cli", "tcp"] },
@@ -69,7 +69,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     shape_bind: {
       type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
-      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, driver_spec: {
+      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: {
         type: "object", required: ["kind"], additionalProperties: false,
         properties: {
           kind: { enum: ["http", "cli", "tcp"] },

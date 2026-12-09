@@ -11,7 +11,7 @@ describe("verifyServedCapabilities", () => {
       if (ptr.shape === "capabilityObservation") return { ok: true, status: 200, body: [] };
       return { ok: true, status: 200, body: [] };
     };
-    const writeFake = async (row: Record<string, unknown>, role: string) => { written.push({ row, role }); return true; };
+    const writeFake = async (row: Record<string, unknown>, role: "walk" | "detector" = "walk") => { written.push({ row, role }); return true; };
 
     const r1 = await verifyServedCapabilities(async () => ({ status: 200, body: { error: "still unserved", unserved: "cap_x" } }), resolveFake, writeFake);
     expect(r1.checked).toBe(1);

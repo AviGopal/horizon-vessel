@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { checkCliTarget, checkHttpOrTcpTarget } from "../src/ssrf";
 import { FramingError, parseResponse } from "../src/probe";
 import { boundShapes, executeBoundShape, observedTargets } from "../src/bind";
-import { parseProcNetTcp } from "../src/watch";
+import { parseProcNetTcp, detectTcpOrHttp } from "../src/watch";
+import { inspectTarget } from "../src/inspect";
 import { extractPointer } from "../src/index";
 
 describe("horizon-vessel core", () => {
@@ -58,5 +59,100 @@ test("buildRegistrationPayload enforces canonical driver_spec schema without fre
   const reg = buildRegistrationPayload() as { shape_inputs: Record<string, any> };
   expect(reg.shape_inputs.target_probe.additionalProperties).toBe(false);
   expect(reg.shape_inputs.target_probe.properties.driver_spec.additionalProperties).toBe(false);
+  expect(reg.shape_inputs.target_probe.properties.sample_args).toEqual({ type: "object" });
+  expect(reg.shape_inputs.shape_bind.properties.input_schema).toEqual({ type: "object" });
+  expect(reg.shape_inputs.shape_bind.properties.sample_args).toEqual({ type: "object" });
   expect(reg.shape_inputs.shape_bind.properties.description).toBeUndefined();
+});
+
+test("[MUST-FAIL] non-HTTP TCP banner target returns 422 on HTTP inspect, classifies as tcp, and inspects cleanly via tcp", async () => {
+  const tcpSrv = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(s) { s.write("RFB 003.008\n"); },
+      data(s) { s.end(); },
+    },
+  });
+  const httpSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() { return new Response("ok"); },
+  });
+  try {
+    const classifiedTcp = await detectTcpOrHttp(tcpSrv.port);
+    expect(classifiedTcp).toEqual({ target: `tcp://127.0.0.1:${tcpSrv.port}`, kind: "tcp", slug: `tcp-${tcpSrv.port}` });
+    const classifiedHttp = await detectTcpOrHttp(httpSrv.port);
+    expect(classifiedHttp).toEqual({ target: `http://127.0.0.1:${httpSrv.port}`, kind: "http", slug: `tcp-${httpSrv.port}` });
+
+    const badHttp = await inspectTarget({ target: `http://127.0.0.1:${tcpSrv.port}`, kind: "http" });
+    expect(badHttp.status).toBe(422);
+
+    const okTcp = await inspectTarget({ target: `tcp://127.0.0.1:${tcpSrv.port}`, kind: "tcp" });
+    expect(okTcp.status).toBe(200);
+    expect(okTcp.body.ok).toBe(true);
+    expect(okTcp.body.banner).toBe("RFB 003.008\n");
+  } finally {
+    tcpSrv.stop(true);
+    httpSrv.stop(true);
+  }
+});
+
+test("[MUST-FAIL] runWatch emits purely factual gap summaries with zero tool-recipe prose", async () => {
+  const { runWatch } = await import("../src/watch");
+  const { readFileSync } = await import("node:fs");
+  const watchSummaries = readFileSync(new URL("../src/watch.ts", import.meta.url), "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.includes("summary:"))
+    .join("\n");
+  for (const forbidden of ["target_inspect", "target_probe", "shape_bind", "concept-db", "read before mutating"]) {
+    expect(watchSummaries).not.toContain(forbidden);
+  }
+  const driftedSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return Response.json({ status: "degraded", ok: false, pending_event_id: "ev-1" });
+    },
+  });
+  const realFetch = globalThis.fetch;
+  const wrote: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes("/resolve")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { pointer?: Record<string, unknown> };
+      const p = body.pointer ?? {};
+      if (p.type === "record_write") {
+        wrote.push((p.row ?? {}) as Record<string, unknown>);
+        return Response.json({ content: { id: `w-${wrote.length}`, seq: wrote.length } });
+      }
+      if (p.head === true) return Response.json({ content: { at_seq: 10 } });
+      return Response.json({ content: [] });
+    }
+    return realFetch(url as any, init);
+  }) as typeof fetch;
+  boundShapes.set("test_drift_read", {
+    shape_name: "test_drift_read",
+    answer_shape: "testDriftRead",
+    target: `http://127.0.0.1:${driftedSrv.port}`,
+    driver_spec: { kind: "http", method: "GET", path_template: "/", mutates: false },
+    input_schema: { type: "object", properties: {} },
+    mutates: false,
+    description: "read",
+  });
+  try {
+    await runWatch({ type: "target_watch", write: true });
+    const driftGap = wrote.find((r) => r.shape === "gap" && r.gap_id === "horizon:drift:test_drift_read");
+    expect(driftGap).toBeDefined();
+    expect(driftGap?.goal_vector).toEqual({ gapObservation: 1 });
+    const summary = String(driftGap?.summary ?? "");
+    expect(summary).toContain("reported drifted state");
+    for (const forbidden of ["target_inspect", "target_probe", "shape_bind", "concept-db", "read before mutating"]) {
+      expect(summary).not.toContain(forbidden);
+    }
+  } finally {
+    boundShapes.delete("test_drift_read");
+    globalThis.fetch = realFetch;
+    driftedSrv.stop(true);
+  }
 });

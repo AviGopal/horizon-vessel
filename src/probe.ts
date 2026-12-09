@@ -56,7 +56,7 @@ export async function executeDriver(
 
   if (spec.mutates === true && !allowMutate) {
     const blocked = kind === "cli" ? checkCliTarget(target) : checkHttpOrTcpTarget(target);
-    if (blocked) return { status: 403, body: { error: blocked } };
+    if (blocked) return { status: 422, body: { error: blocked } };
     lastProbedSpec.set(target, normalizedSpec);
     return {
       status: 200,
@@ -67,7 +67,7 @@ export async function executeDriver(
   try {
     if (kind === "cli") {
       const blocked = checkCliTarget(target);
-      if (blocked) return { status: 403, body: { error: blocked } };
+      if (blocked) return { status: 422, body: { error: blocked } };
       const stdinTemplate = (typeof spec.send_template === "string" && spec.send_template.length > 0)
         ? spec.send_template
         : (typeof spec.body_template === "string" && spec.body_template.length > 0)
@@ -93,7 +93,7 @@ export async function executeDriver(
     }
 
     const blocked = checkHttpOrTcpTarget(target);
-    if (blocked) return { status: 403, body: { error: blocked } };
+    if (blocked) return { status: 422, body: { error: blocked } };
     const method = (spec.method ?? (spec.mutates ? "POST" : "GET")).toUpperCase();
     const rawPath = spec.path_template ?? spec.path;
     const path = rawPath ? interpolate(rawPath, args) : "/";

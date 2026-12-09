@@ -58,10 +58,47 @@ function isDrifted(data: unknown): boolean {
   return false;
 }
 
+export async function detectTcpOrHttp(port: number): Promise<{ target: string; kind: "http" | "tcp"; slug: string }> {
+  const slug = `tcp-${port}`;
+  const isRawBanner = await new Promise<boolean>((resolve) => {
+    let chunks = "";
+    let done = false;
+    const finish = (v: boolean) => { if (!done) { done = true; resolve(v); } };
+    const timer = setTimeout(() => finish(chunks.length > 0 && !chunks.startsWith("HTTP/")), 250);
+    Bun.connect({
+      hostname: "127.0.0.1",
+      port,
+      socket: {
+        data(s, d) {
+          chunks += Buffer.from(d).toString("utf8");
+          if (chunks.length >= 4 || chunks.includes("\n")) {
+            clearTimeout(timer);
+            try { s.end(); } catch { /* ignore */ }
+            finish(!chunks.startsWith("HTTP/"));
+          }
+        },
+        close() { clearTimeout(timer); finish(chunks.length > 0 && !chunks.startsWith("HTTP/")); },
+        error() { clearTimeout(timer); finish(false); },
+      },
+    }).catch(() => { clearTimeout(timer); finish(false); });
+  });
+  return isRawBanner
+    ? { target: `tcp://127.0.0.1:${port}`, kind: "tcp", slug }
+    : { target: `http://127.0.0.1:${port}`, kind: "http", slug };
+}
+
 export async function runWatch(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
   const doWrite = pointer.write !== false;
   if (doWrite) await verifyServedCapabilities().catch(() => {});
-  const ambient = discoverAmbientTargets();
+  const ambient = await Promise.all(
+    discoverAmbientTargets().map(async (t) => {
+      if (t.kind === "http" && t.slug.startsWith("tcp-")) {
+        const port = Number(t.slug.slice(4));
+        if (Number.isFinite(port) && port > 0) return detectTcpOrHttp(port);
+      }
+      return t;
+    }),
+  );
   const headRes = await resolveDiscovery({ type: "record_read", head: true });
   const hb = headRes.body as { at_seq?: unknown; content?: { at_seq?: unknown } } | null;
   const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
@@ -102,8 +139,8 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       if (doWrite && prev?.status !== "open") {
         const ok = await writeWalRow({
           shape: "gap", gap_id: gid, status: "open", walkable: true,
-          category: "unmodeled_horizon", severity: "medium", target: t.target, kind: t.kind, goal_vector: { boundShape: 1, probeObservation: 0.8, targetDescriptor: 0.6 },
-          summary: `Unmodeled ambient ${t.kind} target at ${t.target}. Inspect with target_inspect, probe with target_probe, and bind a verified read shape with shape_bind (using candidate_shape_name and candidate_answer_shape; record reusable notes in concept-db if useful).`,
+          category: "unmodeled_horizon", severity: "medium", target: t.target, kind: t.kind, goal_vector: { boundShape: 1 },
+          summary: `Unmodeled ambient ${t.kind} target observed listening at ${t.target}; no verified read boundShape currently covers ${t.target}.`,
         }, "detector");
         if (ok) opened++;
       }
@@ -145,8 +182,8 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     if (drifted && prev?.status !== "open" && doWrite) {
       const w = await writeWalRow({
         shape: "gap", gap_id: gid, status: "open", walkable: true,
-        category: "horizon_state_drift", severity: "medium", target: b.target, bound_shape: b.shape_name, observed: data, goal_vector: { [b.answer_shape]: 1, watchState: 0.8 },
-        summary: `External target ${b.target} (${b.shape_name}) drifted: ${JSON.stringify(data).slice(0, 400)}. Inspect/reconcile via bound shapes (read before mutating) so target_watch observes recovery.`,
+        category: "horizon_state_drift", severity: "medium", target: b.target, bound_shape: b.shape_name, observed: data, goal_vector: { gapObservation: 1 },
+        summary: `External target ${b.target} (${b.shape_name}) reported drifted state: ${JSON.stringify(data).slice(0, 400)}.`,
       }, "detector");
       if (w) opened++;
     } else if (ok && !drifted && prev?.status === "open" && doWrite) {
