@@ -26,6 +26,10 @@ function stripVolatile(v: unknown): unknown {
 }
 
 export function canonicalDigest(data: unknown): string {
+  if (Array.isArray(data) && data.length >= 10 && data.every((x) => typeof x === "number" || typeof x === "string")) {
+    const setNorm = JSON.stringify([...data.slice(0, 30)].map(String).sort());
+    return createHash("sha256").update(setNorm).digest("hex");
+  }
   const norm = typeof data === "string" ? data.trim() : JSON.stringify(stripVolatile(data));
   return createHash("sha256").update(norm ?? "").digest("hex");
 }
@@ -284,7 +288,12 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       const ans = answers.filter((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0).at(-1);
       if (!ans || gradedRefs.has(ans.id)) continue;
       const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)));
-      if (!hadWalkCall) continue;
+      if (!hadWalkCall) {
+        await writeWalRow({
+          shape: "outcome", r: 0, why: "unconsumed_noop_answer", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
+        }, "detector");
+        continue;
+      }
       const ok = await writeWalRow({
         shape: "outcome", r: 1, event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
       }, "detector");
