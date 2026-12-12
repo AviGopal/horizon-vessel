@@ -1,12 +1,45 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { HORIZON_BIN_DIR } from "./config";
+import { HORIZON_BIN_DIR, VESSEL_ID } from "./config";
 import { boundShapes, observedTargets, resolveDiscovery, writeWalRow } from "./bind";
 import { executeDriver } from "./probe";
 import { verifyServedCapabilities } from "./capabilities";
 
 type Row = Record<string, unknown> & { id: string; seq: number; shape: string };
 const SKIP_PORTS = new Set([22, 6379, 8000]);
+const VOLATILE_KEYS = new Set(["timestamp", "generated_at", "fetched_at", "server_time", "request_id", "cf_ray"]);
+
+export const lastObservedDigests = new Map<string, string>();
+
+function stripVolatile(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(stripVolatile);
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      if (VOLATILE_KEYS.has(k.toLowerCase())) continue;
+      out[k] = stripVolatile((v as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return v;
+}
+
+export function canonicalDigest(data: unknown): string {
+  const norm = typeof data === "string" ? data.trim() : JSON.stringify(stripVolatile(data));
+  return createHash("sha256").update(norm ?? "").digest("hex");
+}
+
+function previewText(data: unknown): string {
+  const s = typeof data === "string" ? data.trim() : JSON.stringify(data);
+  return (s ?? "").slice(0, 320);
+}
+
+function previewValue(data: unknown): unknown {
+  if (typeof data === "string") return data.slice(0, 600);
+  const s = JSON.stringify(data);
+  return s && s.length <= 1200 ? data : (s ?? "").slice(0, 1200);
+}
 
 export function parseProcNetTcp(txt: string): number[] {
   const ports = new Set<number>();
@@ -104,12 +137,21 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
   const after_seq = Math.max(0, Number.isFinite(head) ? head - 2000 : 0);
 
-  const [gRes, hRes, sRes, fRes] = await Promise.all([
+  const [gRes, hRes, sRes, fRes, obsRes, wcRes, ansRes, outRes] = await Promise.all([
     resolveDiscovery({ type: "record_read", shape: "gap", stored: true }),
     resolveDiscovery({ type: "record_read", shape: "hop", where: { phase: "ended" }, after_seq }),
     resolveDiscovery({ type: "record_read", shape: "selection", after_seq }),
     resolveDiscovery({ type: "record_read", shape: "failure", after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "horizonObservation", latest_by: "bound_shape" }),
+    resolveDiscovery({ type: "record_read", shape: "world_changed", where: { role: "detector", writer: VESSEL_ID }, after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "answer", where: { role: "described" }, after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "outcome", after_seq }),
   ]);
+  for (const o of unwrapRows(obsRes.body)) {
+    const sh = typeof o.bound_shape === "string" ? o.bound_shape : "";
+    const dg = typeof o.digest === "string" ? o.digest : "";
+    if (sh && dg && !lastObservedDigests.has(sh)) lastObservedDigests.set(sh, dg);
+  }
   const gaps = unwrapRows(gRes.body);
   const endedSels = new Set(unwrapRows(hRes.body).map((h) => String(h.selection_ref ?? "")));
   const failedSels = new Set(unwrapRows(fRes.body).filter((f) => f.role === "walk" && f.kind === undefined).map((f) => String(f.selection_ref ?? "")));
@@ -170,13 +212,38 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   }
 
   const polled: Array<Record<string, unknown>> = [];
+  let novelty = 0;
   for (const b of readBounds) {
     const live = await executeDriver(b.target, b.driver_spec, Object.create(null), false);
     const ok = live.status === 200 && live.body.ok === true;
     const data = ok ? live.body.sample_output : undefined;
     if (ok) observedTargets.add(b.target);
     const drifted = ok && isDrifted(data);
-    polled.push({ shape_name: b.shape_name, target: b.target, ok, drifted });
+    let digest: string | undefined;
+    let changed = false;
+    if (ok && !drifted && data !== undefined) {
+      digest = canonicalDigest(data);
+      const prevDigest = lastObservedDigests.get(b.shape_name);
+      if (prevDigest === undefined) {
+        lastObservedDigests.set(b.shape_name, digest);
+        if (doWrite) {
+          await writeWalRow({ shape: "horizonObservation", bound_shape: b.shape_name, target: b.target, digest, baseline: true }, "detector");
+        }
+      } else if (prevDigest !== digest) {
+        changed = true;
+        lastObservedDigests.set(b.shape_name, digest);
+        if (doWrite) {
+          await writeWalRow({ shape: "horizonObservation", bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevDigest }, "detector");
+          const w = await writeWalRow({
+            shape: "world_changed",
+            what: `External target ${b.target} (${b.shape_name}) published updated content: ${previewText(data)}`,
+            bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevDigest, observed: previewValue(data),
+          }, "detector");
+          if (w) novelty++;
+        }
+      }
+    }
+    polled.push({ shape_name: b.shape_name, target: b.target, ok, drifted, ...(digest ? { digest, changed } : {}) });
     const gid = `horizon:drift:${b.shape_name}`;
     const prev = latestGap.get(gid);
     if (drifted && prev?.status !== "open" && doWrite) {
@@ -203,8 +270,30 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     }
   }
 
+  let verifiedNovelty = 0;
+  if (doWrite) {
+    const noveltyAsks = unwrapRows(wcRes.body);
+    const answers = unwrapRows(ansRes.body).sort((a, b) => a.seq - b.seq);
+    const gradedRefs = new Set(
+      unwrapRows(outRes.body)
+        .filter((o) => o.role === "person" || o.role === "detector")
+        .flatMap((o) => [o.input_refs ?? []].flat().map(String)),
+    );
+    for (const ask of noveltyAsks) {
+      if (gradedRefs.has(ask.id)) continue;
+      const ans = answers.filter((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0).at(-1);
+      if (!ans || gradedRefs.has(ans.id)) continue;
+      const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)));
+      if (!hadWalkCall) continue;
+      const ok = await writeWalRow({
+        shape: "outcome", r: 1, event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
+      }, "detector");
+      if (ok) verifiedNovelty++;
+    }
+  }
+
   return {
     status: 200,
-    body: { shape: "watchState", ok: true, ambient_count: ambient.length, bound_count: boundShapes.size, polled, opened, closed },
+    body: { shape: "watchState", ok: true, ambient_count: ambient.length, bound_count: boundShapes.size, polled, opened, closed, novelty, verified_novelty: verifiedNovelty },
   };
 }
