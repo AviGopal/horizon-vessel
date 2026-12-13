@@ -58,7 +58,10 @@ export function buildRegistrationPayload(): Record<string, unknown> {
           kind: { enum: ["http", "cli", "tcp"] },
           method: { type: "string" },
           path_template: { type: "string" },
+          path: { type: "string" },
           argv_template: { type: "array", items: { type: "string" } },
+          args: { type: "array", items: { type: "string" } },
+          headers: { type: "object" },
           send_template: { type: "string" },
           body_template: { type: "string" },
           response_format: { enum: ["json", "text", "lines"] },
@@ -75,7 +78,10 @@ export function buildRegistrationPayload(): Record<string, unknown> {
           kind: { enum: ["http", "cli", "tcp"] },
           method: { type: "string" },
           path_template: { type: "string" },
+          path: { type: "string" },
           argv_template: { type: "array", items: { type: "string" } },
+          args: { type: "array", items: { type: "string" } },
+          headers: { type: "object" },
           send_template: { type: "string" },
           body_template: { type: "string" },
           response_format: { enum: ["json", "text", "lines"] },
@@ -92,13 +98,21 @@ export function buildRegistrationPayload(): Record<string, unknown> {
   const shape_answers: Record<string, string> = {
     target_inspect: "targetDescriptor", target_probe: "probeObservation", shape_bind: "boundShape", target_watch: "watchState",
   };
+  const shape_descriptions: Record<string, string> = {
+    target_inspect: "Inspect an external HTTP URL, TCP endpoint, or CLI binary read-only.",
+    target_probe: "Empirically probe a candidate driver_spec against an external target read-only.",
+    shape_bind: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL.",
+    target_watch: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
+  };
+  const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
   for (const b of boundShapes.values()) {
     shape_inputs[b.shape_name] = b.input_schema;
     shape_answers[b.shape_name] = b.answer_shape;
+    if (b.description) shape_descriptions[b.shape_name] = b.description;
   }
   return {
     vesselId: VESSEL_ID, vesselName: "horizon-vessel", version: "0.1.0", endpoint: VESSEL_ENDPOINT,
-    protocol: "http", shapes: Object.keys(shape_inputs), shape_inputs, shape_answers,
+    protocol: "http", shapes: Object.keys(shape_inputs), shape_inputs, shape_answers, shape_descriptions, shape_consumes,
     resolve_endpoint: "/resolve", resolve_request_format: "pointer", resolve_timeout_ms: 15_000,
     auth_scheme: "ApiKey", systemVessel: true,
   };
@@ -131,6 +145,7 @@ export async function replayBoundShapes(): Promise<number> {
         description: typeof raw.description === "string" ? raw.description : "",
         ...(typeof raw.bind_selection_ref === "string" ? { bind_selection_ref: raw.bind_selection_ref } : {}),
       });
+      if (raw.mutates !== true) observedTargets.add(raw.target);
     }
   }
   return boundShapes.size;

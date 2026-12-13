@@ -13,7 +13,7 @@ export function checkHttpOrTcpTarget(raw: string): string | null {
   if (host === "169.254.169.254" || host.startsWith("169.254.")) return "cloud metadata address blocked";
   const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
   if (!Number.isFinite(port) || port < 1 || port > 65535) return `invalid port: ${u.port}`;
-  if (BLOCKED_PORTS.has(port) || (port >= 8100 && port <= 8499)) {
+  if (BLOCKED_PORTS.has(port) || (port >= 8080 && port <= 8599)) {
     return `refusing internal substrate control port ${port}`;
   }
   return null;

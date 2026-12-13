@@ -228,7 +228,13 @@ test("[MUST-FAIL] runWatch detects external content-digest novelty without false
     const ansId = `ans-${++seq}`;
     wal.push({ id: ansId, seq, shape: "answer", role: "described", root: ask!.id, input_refs: [ask!.id], text: "Release v2.0.0 added item b." });
 
-    // Poll 4: verifies grounded answer and writes detector outcome { r: 1 }
+    // Poll 4a: without downstream consumption, no synthetic r=1 is minted
+    const r4a = await runWatch({ type: "target_watch", write: true });
+    expect(r4a.body.verified_novelty).toBe(0);
+    expect(wal.find((r) => r.shape === "outcome" && r.role === "detector")).toBeUndefined();
+
+    // Poll 4b: once a downstream root consumes ansId, detector writes outcome { r: 1 }
+    wal.push({ id: `sel-down-${++seq}`, seq, shape: "selection", role: "walk", a: "call/ext_feed", root: "other-root", input_refs: [ansId] });
     const r4 = await runWatch({ type: "target_watch", write: true });
     expect(r4.body.verified_novelty).toBe(1);
     const out = wal.find((r) => r.shape === "outcome" && r.role === "detector");
