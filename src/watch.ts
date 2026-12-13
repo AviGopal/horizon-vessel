@@ -147,9 +147,9 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     resolveDiscovery({ type: "record_read", shape: "selection", after_seq }),
     resolveDiscovery({ type: "record_read", shape: "failure", after_seq }),
     resolveDiscovery({ type: "record_read", shape: "horizonObservation", latest_by: "bound_shape" }),
-    resolveDiscovery({ type: "record_read", shape: "world_changed", where: { role: "detector", writer: VESSEL_ID }, after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "world_changed", where: { role: "detector", writer: VESSEL_ID } }),
     resolveDiscovery({ type: "record_read", shape: "answer", where: { role: "described" }, after_seq }),
-    resolveDiscovery({ type: "record_read", shape: "outcome", after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "outcome" }),
   ]);
   for (const o of unwrapRows(obsRes.body)) {
     const sh = typeof o.bound_shape === "string" ? o.bound_shape : "";
@@ -295,8 +295,26 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   if (doWrite) {
     const answers = unwrapRows(ansRes.body).sort((a, b) => a.seq - b.seq);
     const allSelsRaw = unwrapRows(sRes.body).filter((s) => s.role === "walk" && !failedSels.has(s.id));
+    const stalledAskIds = new Set(
+      unwrapRows(fRes.body)
+        .filter((f) => f.role === "walk" && f.ends === "stall" && typeof f.root === "string")
+        .map((f) => String(f.root)),
+    );
+    const latestSeqByBound = new Map<string, number>();
+    for (const w of noveltyAsks) {
+      const bs = typeof w.bound_shape === "string" ? w.bound_shape : "";
+      if (bs) latestSeqByBound.set(bs, Math.max(latestSeqByBound.get(bs) ?? -1, w.seq));
+    }
     for (const ask of noveltyAsks) {
       if (gradedRefs.has(ask.id)) continue;
+      const bs = typeof ask.bound_shape === "string" ? ask.bound_shape : "";
+      const superseded = bs !== "" && (latestSeqByBound.get(bs) ?? -1) > ask.seq;
+      if (superseded || stalledAskIds.has(ask.id)) {
+        await writeWalRow({
+          shape: "outcome", r: 0, root: ask.id, why: superseded ? "superseded_novelty_ask" : "episode_stalled", input_refs: [ask.id],
+        }, "detector");
+        continue;
+      }
       const ans = answers.filter((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0).at(-1);
       if (!ans || gradedRefs.has(ans.id)) continue;
       const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)));
