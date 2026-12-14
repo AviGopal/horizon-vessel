@@ -16,7 +16,9 @@ export interface DriverSpec {
   mutates?: boolean;
 }
 
+export const TEMPLATE_PARAM_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}|\{([A-Za-z_][A-Za-z0-9_.-]*)\}/g;
 export const lastProbedSpec = new Map<string, DriverSpec>();
+export const lastProbedSampleArgs = new Map<string, Record<string, unknown>>();
 
 export class FramingError extends Error {
   readonly framingSample: string;
@@ -27,7 +29,8 @@ export class FramingError extends Error {
 }
 
 export function interpolate(tpl: string, args: Record<string, unknown>): string {
-  return tpl.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_m, k: string) => {
+  return tpl.replace(TEMPLATE_PARAM_RE, (_m, k1?: string, k2?: string) => {
+    const k = (k1 ?? k2) ?? "";
     const v = Object.hasOwn(args, k) ? args[k] : "";
     return v === undefined || v === null ? "" : String(v);
   });
@@ -51,13 +54,14 @@ export async function executeDriver(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const kind = inferKind(target, spec.kind);
   const format = spec.response_format ?? (kind === "http" ? "json" : "text");
-  const names = candidateNamesFor(target);
+  const names = candidateNamesFor(target, spec.path_template ?? spec.path);
   const normalizedSpec: DriverSpec = { ...spec, kind, response_format: format };
 
   if (spec.mutates === true && !allowMutate) {
     const blocked = kind === "cli" ? checkCliTarget(target) : checkHttpOrTcpTarget(target);
     if (blocked) return { status: 422, body: { error: blocked } };
     lastProbedSpec.set(target, normalizedSpec);
+    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
     return {
       status: 200,
       body: { shape: "probeObservation", ok: true, dry_validated: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec },
@@ -80,6 +84,7 @@ export async function executeDriver(
       if (!res.ok) return { status: 422, body: { error: `cli exited ${res.exit_code}`, stderr: res.stderr, stdout: res.stdout } };
       const parsed = parseResponse(res.stdout, format);
       lastProbedSpec.set(target, normalizedSpec);
+    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
       return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, exit_code: res.exit_code, sample_output: parsed } };
     }
 
@@ -89,15 +94,16 @@ export async function executeDriver(
       if (!res.ok) return { status: 422, body: { error: res.error ?? "tcp probe failed" } };
       const parsed = parseResponse(res.banner, format);
       lastProbedSpec.set(target, normalizedSpec);
+    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
       return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, sample_output: parsed } };
     }
 
-    const blocked = checkHttpOrTcpTarget(target);
+    const interpolatedTarget = interpolate(target, args);
+    const blocked = checkHttpOrTcpTarget(interpolatedTarget);
     if (blocked) return { status: 422, body: { error: blocked } };
     const method = (spec.method ?? (spec.mutates ? "POST" : "GET")).toUpperCase();
     const rawPath = spec.path_template ?? spec.path;
-    const path = rawPath ? interpolate(rawPath, args) : "/";
-    const url = new URL(path, target).href;
+    const url = rawPath ? new URL(interpolate(rawPath, args), interpolatedTarget).href : interpolatedTarget;
     const headers: Record<string, string> = Object.create(null);
     if (spec.headers && typeof spec.headers === "object" && !Array.isArray(spec.headers)) {
       for (const [k, v] of Object.entries(spec.headers)) headers[k] = interpolate(String(v), args);
@@ -107,10 +113,22 @@ export async function executeDriver(
       body = spec.body_template ? interpolate(spec.body_template, args) : JSON.stringify(args);
       if (!headers["content-type"] && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
     }
+    const JSON_PARSE_CAP = 512 * 1024;
+    const capSampleOutput = (v: unknown, maxBytes = 65536): unknown => {
+      const s = JSON.stringify(v);
+      if (!s || s.length <= maxBytes) return v;
+      if (Array.isArray(v)) {
+        let n = Math.min(v.length, 50);
+        while (n > 1 && JSON.stringify(v.slice(0, n)).length > maxBytes) n--;
+        if (n > 0 && JSON.stringify(v.slice(0, n)).length <= maxBytes) return v.slice(0, n);
+      }
+      return v;
+    };
+    const readCap = format === "json" ? JSON_PARSE_CAP : OUTPUT_CAP;
     const fetchOnce = (hs: Record<string, string>) =>
       fetch(url, { method, headers: hs, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
     let r = await fetchOnce(headers);
-    let raw = (await r.text()).slice(0, OUTPUT_CAP);
+    let raw = (await r.text()).slice(0, readCap);
     if (r.status === 406) {
       let requiredHeader: Record<string, string> | null = null;
       try {
@@ -135,13 +153,14 @@ export async function executeDriver(
         Object.assign(headers, requiredHeader);
         normalizedSpec.headers = { ...headers };
         r = await fetchOnce(headers);
-        raw = (await r.text()).slice(0, OUTPUT_CAP);
+        raw = (await r.text()).slice(0, readCap);
       }
     }
-    if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw } };
+    if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw.slice(0, OUTPUT_CAP) } };
     const parsed = parseResponse(raw, format);
     lastProbedSpec.set(target, normalizedSpec);
-    return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, http_status: r.status, sample_output: parsed } };
+    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
+    return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, http_status: r.status, sample_output: capSampleOutput(parsed) } };
   } catch (err) {
     if (err instanceof FramingError) {
       return { status: 422, body: { error: err.message, class: "unsupported_response_framing", framing_sample: err.framingSample } };

@@ -10,10 +10,41 @@ export function inferKind(target: string, explicit?: string): TargetKind {
   return "cli";
 }
 
-export function candidateNamesFor(target: string): { candidate_shape_name: string; candidate_answer_shape: string } {
+function cleanPathSlug(raw: string): string {
+  return raw
+    .replace(/[?#].*$/, "")
+    .replace(/\{\{[^}]*\}\}|\{[^{}]*\}/g, "")
+    .replace(/\.(json|xml|rss|atom|txt|html|csv)$/i, "")
+    .replace(/[^a-zA-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 20);
+}
+
+export function candidateNamesFor(target: string, pathHint?: string): { candidate_shape_name: string; candidate_answer_shape: string } {
+  const loopHttp = target.match(/^(?:https?|tcp):\/\/127\.0\.0\.1:(\d+)(\/[^?#]*)?/);
+  if (loopHttp) {
+    const port = loopHttp[1]!;
+    const inlinePath = loopHttp[2] ?? "";
+    const eff = pathHint ? (pathHint.startsWith("/") ? pathHint : `${inlinePath}/${pathHint}`) : inlinePath;
+    const ps = cleanPathSlug(eff);
+    const s = (ps ? `tcp_${port}_${ps}` : `tcp_${port}`).slice(0, 42);
+    return { candidate_shape_name: `hz_${s}`, candidate_answer_shape: `hz_${s}Out` };
+  }
+  const httpMatch = target.match(/^https?:\/\/([^/?#]+)(\/[^?#]*)?/);
+  if (httpMatch) {
+    const hostRaw = httpMatch[1]!;
+    const inlinePath = httpMatch[2] ?? "";
+    const hostSlug = hostRaw
+      .replace(/\.(com|org|net|io|dev|app|gov|edu)(:\d+)?$/i, "$2")
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 20);
+    const eff = pathHint ? (pathHint.startsWith("/") ? pathHint : `${inlinePath}/${pathHint}`) : inlinePath;
+    const pathSlug = cleanPathSlug(eff);
+    const s = [hostSlug, pathSlug].filter(Boolean).join("_").replace(/^_+|_+$/g, "").slice(0, 42) || "target";
+    return { candidate_shape_name: `hz_${s}`, candidate_answer_shape: `hz_${s}Out` };
+  }
   const s = target
-    .replace(/^https?:\/\/127\.0\.0\.1:/, "tcp_")
-    .replace(/^tcp:\/\/127\.0\.0\.1:/, "tcp_")
     .replace(/^\/.*\//, "cli_")
     .replace(/[^a-zA-Z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
@@ -25,7 +56,7 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
   const target = typeof pointer.target === "string" ? pointer.target.trim() : "";
   if (!target) return { status: 400, body: { error: "target is required" } };
   const kind = inferKind(target, typeof pointer.kind === "string" ? pointer.kind : undefined);
-  const names = candidateNamesFor(target);
+  const names = candidateNamesFor(target, typeof pointer.path === "string" ? pointer.path : undefined);
 
   if (kind === "cli") {
     const blocked = checkCliTarget(target);

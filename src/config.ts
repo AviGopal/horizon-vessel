@@ -5,5 +5,6 @@ export const VESSEL_ENDPOINT = process.env.VESSEL_ENDPOINT ?? `http://127.0.0.1:
 export const DISCOVERY_ENDPOINT = process.env.DISCOVERY_ENDPOINT ?? process.env.DISCOVERY_VESSEL_ENDPOINT ?? "http://127.0.0.1:8100";
 export const METABOB_API_KEY = process.env.METABOB_API_KEY ?? "";
 export const HORIZON_BIN_DIR = process.env.HORIZON_BIN_DIR ?? "/usr/local/share/horizon/bin";
+export const HORIZON_PROC_NET_TCP = process.env.HORIZON_PROC_NET_TCP ?? "/proc/net/tcp";
 export const OUTPUT_CAP = 6144;
 export const EXEC_TIMEOUT_MS = 5000;

@@ -1,5 +1,6 @@
 import { DISCOVERY_ENDPOINT, METABOB_API_KEY, VESSEL_ENDPOINT, VESSEL_ID } from "./config";
-import { executeDriver, lastProbedSpec, type DriverSpec } from "./probe";
+import { candidateNamesFor } from "./inspect";
+import { executeDriver, lastProbedSampleArgs, lastProbedSpec, TEMPLATE_PARAM_RE, type DriverSpec } from "./probe";
 
 export interface BoundShape {
   id?: string;
@@ -12,6 +13,9 @@ export interface BoundShape {
   description: string;
   bind_selection_ref?: string;
   input_refs?: string[];
+  origin_selection_ref?: string;
+  origin_input_refs?: string[];
+  bound_root_id?: string;
 }
 
 const RESERVED = new Set([
@@ -142,6 +146,7 @@ export async function replayBoundShapes(): Promise<number> {
   const res = await resolveDiscovery({ type: "record_read", shape: "boundShape" });
   const rows = (Array.isArray(res.body) ? res.body : Array.isArray((res.body as { content?: unknown })?.content) ? ((res.body as { content: unknown[] }).content) : []) as Array<Record<string, unknown>>;
   rows.sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+  const bySelRef = new Map<string, string>();
   for (const raw of rows) {
     if (typeof raw.shape_name === "string" && typeof raw.target === "string" && typeof raw.driver_spec === "object" && raw.driver_spec !== null) {
       const prev = boundShapes.get(raw.shape_name);
@@ -152,6 +157,9 @@ export async function replayBoundShapes(): Promise<number> {
         : typeof raw.selection_ref === "string" && raw.selection_ref
           ? raw.selection_ref
           : prev?.bind_selection_ref;
+      const originSelRef = prev?.origin_selection_ref ?? selRef;
+      const originInputRefs = prev?.origin_input_refs ?? (rawRefs.length > 0 ? rawRefs : undefined);
+      if (selRef) bySelRef.set(selRef, raw.shape_name);
       const rowId = typeof raw.id === "string" && raw.id ? raw.id : prev?.id;
       boundShapes.set(raw.shape_name, {
         ...(rowId ? { id: rowId } : {}),
@@ -164,11 +172,122 @@ export async function replayBoundShapes(): Promise<number> {
         description: typeof raw.description === "string" ? raw.description : "",
         ...(selRef ? { bind_selection_ref: selRef } : {}),
         ...(mergedRefs.length > 0 ? { input_refs: mergedRefs } : {}),
+        ...(originSelRef ? { origin_selection_ref: originSelRef } : {}),
+        ...(originInputRefs ? { origin_input_refs: originInputRefs } : {}),
       });
       if (raw.mutates !== true) observedTargets.add(raw.target);
     }
   }
+  for (const raw of rows) {
+    const contentObj = typeof raw.content === "object" && raw.content !== null ? (raw.content as Record<string, unknown>) : undefined;
+    const rawSel = typeof raw.bind_selection_ref === "string" && raw.bind_selection_ref
+      ? raw.bind_selection_ref
+      : typeof raw.selection_ref === "string" && raw.selection_ref
+        ? raw.selection_ref
+        : undefined;
+    const sName = typeof raw.shape_name === "string"
+      ? raw.shape_name
+      : typeof contentObj?.shape_name === "string"
+        ? contentObj.shape_name
+        : rawSel
+          ? bySelRef.get(rawSel)
+          : undefined;
+    if (!sName) continue;
+    const cur = boundShapes.get(sName);
+    if (!cur) continue;
+    const rawRefs = Array.isArray(raw.input_refs) ? raw.input_refs.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+    const mergedRefs = [...new Set([...(cur.input_refs ?? []), ...rawRefs])];
+    const selRef = cur.bind_selection_ref ?? rawSel;
+    const originSelRef = cur.origin_selection_ref ?? rawSel;
+    const originInputRefs = cur.origin_input_refs
+      ?? (rawRefs.length > 0 && (!cur.origin_selection_ref || rawSel === cur.origin_selection_ref) ? rawRefs : undefined);
+    boundShapes.set(sName, {
+      ...cur,
+      ...(selRef ? { bind_selection_ref: selRef } : {}),
+      ...(mergedRefs.length > 0 ? { input_refs: mergedRefs } : {}),
+      ...(originSelRef ? { origin_selection_ref: originSelRef } : {}),
+      ...(originInputRefs ? { origin_input_refs: originInputRefs } : {}),
+    });
+  }
   return boundShapes.size;
+}
+
+function templateParamsOfSpec(spec: DriverSpec, target = ""): Set<string> {
+  const templates = [
+    target,
+    spec.path_template,
+    spec.path,
+    spec.body_template,
+    spec.send_template,
+    ...(Array.isArray(spec.argv_template) ? spec.argv_template : []),
+    ...(Array.isArray(spec.args) ? spec.args : []),
+  ].filter((x): x is string => typeof x === "string" && x.includes("{"));
+  const params = new Set<string>();
+  for (const t of templates) {
+    for (const m of t.matchAll(new RegExp(TEMPLATE_PARAM_RE.source, "g"))) {
+      const k = m[1] ?? m[2];
+      if (k) params.add(k);
+    }
+  }
+  return params;
+}
+
+function inferInputSchemaFromSpec(spec: DriverSpec, target = ""): Record<string, unknown> {
+  const params = templateParamsOfSpec(spec, target);
+  if (params.size === 0) return { type: "object", properties: {} };
+  return {
+    type: "object",
+    properties: Object.fromEntries([...params].map((p) => [p, { type: ["string", "number", "integer"] }])),
+  };
+}
+
+function widenTemplateParamSchema(schema: Record<string, unknown>, spec: DriverSpec, target = ""): Record<string, unknown> {
+  const params = templateParamsOfSpec(spec, target);
+  if (params.size === 0) return schema;
+  const rawProps = schema.properties;
+  if (typeof rawProps !== "object" || rawProps === null || Array.isArray(rawProps)) return schema;
+  let changed = false;
+  const nextProps: Record<string, unknown> = { ...(rawProps as Record<string, unknown>) };
+  for (const p of params) {
+    const sub = nextProps[p];
+    if (typeof sub === "object" && sub !== null && !Array.isArray(sub)) {
+      const t = (sub as { type?: unknown }).type;
+      if (t === "string" || t === "number" || t === "integer") {
+        nextProps[p] = { ...(sub as Record<string, unknown>), type: ["string", "number", "integer"] };
+        changed = true;
+      }
+    }
+  }
+  return changed ? { ...schema, properties: nextProps } : schema;
+}
+
+export function effectiveEndpointKey(target: string, spec: DriverSpec): string {
+  const kind = spec.kind ?? "http";
+  if (kind === "cli") {
+    const argv = Array.isArray(spec.argv_template) ? spec.argv_template : Array.isArray(spec.args) ? spec.args : [];
+    return `cli:${target}:${JSON.stringify(argv)}:${spec.send_template ?? spec.body_template ?? ""}`;
+  }
+  if (kind === "tcp") {
+    return `tcp:${target}:${spec.send_template ?? ""}`;
+  }
+  const method = (spec.method ?? (spec.mutates ? "POST" : "GET")).toUpperCase();
+  const rawPath = spec.path_template ?? spec.path;
+  const normTpl = (s: string) => s
+    .replace(/%7B/gi, "{")
+    .replace(/%7D/gi, "}")
+    .replace(new RegExp(TEMPLATE_PARAM_RE.source, "g"), "{}")
+    .replace(/\/+$/, "");
+  let full = normTpl(target);
+  if (rawPath) {
+    try {
+      const safeBase = target.replace(new RegExp(TEMPLATE_PARAM_RE.source, "g"), "__param__");
+      const safePath = rawPath.replace(new RegExp(TEMPLATE_PARAM_RE.source, "g"), "__param__");
+      full = normTpl(new URL(safePath, safeBase).href.replace(/__param__/g, "{id}"));
+    } catch {
+      full = `${normTpl(target)}/${normTpl(rawPath)}`;
+    }
+  }
+  return `http:${method}:${full}:${spec.mutates === true}`;
 }
 
 export async function bindShape(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -183,27 +302,53 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
     return { status: 422, body: { error: "answer_shape, target, and verified driver_spec (or prior target_probe) are required" } };
   }
   const spec = rawSpec as DriverSpec;
+  const prev = boundShapes.get(name);
+  if (prev && effectiveEndpointKey(prev.target, prev.driver_spec) !== effectiveEndpointKey(target, spec)) {
+    const baseCand = candidateNamesFor(target, spec.path_template ?? spec.path).candidate_shape_name;
+    let suggested = baseCand !== name && !boundShapes.has(baseCand) ? baseCand : `${baseCand.slice(0, 44)}_op`;
+    let n = 2;
+    while (boundShapes.has(suggested) || suggested === name) {
+      suggested = `${baseCand.slice(0, 44)}_${n++}`;
+    }
+    return {
+      status: 422,
+      body: {
+        error: `shape_name '${name}' is already bound to a different endpoint (${prev.target}); bind this endpoint under a distinct shape_name such as '${suggested}'`,
+        class: "shape_name_collision",
+        existing_target: prev.target,
+        suggested_shape_name: suggested,
+      },
+    };
+  }
   if (spec.mutates === true && !observedTargets.has(target)) return { status: 422, body: { error: "read-before-mutate: observe target via target_inspect or non-mutating target_probe before binding a mutating shape" } };
-  const inputSchema = pointer.input_schema && typeof pointer.input_schema === "object" && !Array.isArray(pointer.input_schema)
-    ? (pointer.input_schema as Record<string, unknown>) : { type: "object", properties: {} };
+  const rawInputSchema = pointer.input_schema && typeof pointer.input_schema === "object" && !Array.isArray(pointer.input_schema)
+    ? (pointer.input_schema as Record<string, unknown>) : inferInputSchemaFromSpec(spec, target);
+  const inputSchema = widenTemplateParamSchema(rawInputSchema, spec, target);
   if (JSON.stringify(inputSchema).length > 4096) return { status: 400, body: { error: "input_schema exceeds 4096 bytes" } };
   const sample = pointer.sample_args && typeof pointer.sample_args === "object" && !Array.isArray(pointer.sample_args)
-    ? (pointer.sample_args as Record<string, unknown>) : Object.create(null);
+    ? (pointer.sample_args as Record<string, unknown>)
+    : (lastProbedSampleArgs.get(target) ?? Object.create(null));
 
   const probe = await executeDriver(target, spec, sample, false);
   if (probe.status !== 200 || probe.body.ok !== true) {
     return { status: 422, body: { error: "shape_bind requires passing target_probe verification", probe: probe.body } };
   }
-  const bindSelRef = typeof pointer.selection_ref === "string" && pointer.selection_ref ? pointer.selection_ref : undefined;
-  const inputRefs = Array.isArray(pointer.input_refs)
-    ? [...new Set(pointer.input_refs.filter((x): x is string => typeof x === "string" && x.length > 0))]
+  const bindSelRef = typeof pointer.selection_ref === "string" && pointer.selection_ref ? pointer.selection_ref : prev?.bind_selection_ref;
+  const rawInputRefs = Array.isArray(pointer.input_refs)
+    ? pointer.input_refs.filter((x): x is string => typeof x === "string" && x.length > 0)
     : [];
+  const inputRefs = [...new Set([...(prev?.input_refs ?? []), ...rawInputRefs])];
+  const originSelRef = prev?.origin_selection_ref ?? bindSelRef;
+  const originInputRefs = prev?.origin_input_refs ?? (rawInputRefs.length > 0 ? rawInputRefs : undefined);
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
     mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? pointer.description : `Bound ${name} for ${target}`,
     ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
     ...(inputRefs.length > 0 ? { input_refs: inputRefs } : {}),
+    ...(originSelRef ? { origin_selection_ref: originSelRef } : {}),
+    ...(originInputRefs ? { origin_input_refs: originInputRefs } : {}),
+    ...(prev?.bound_root_id !== undefined ? { bound_root_id: prev.bound_root_id } : {}),
   };
   const written = await writeWalRowWithId({ shape: "boundShape", ...entry, input_refs: inputRefs }, "detector");
   if (written.id) entry.id = written.id;

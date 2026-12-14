@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { HORIZON_BIN_DIR, VESSEL_ID } from "./config";
-import { boundShapes, observedTargets, resolveDiscovery, writeWalRow } from "./bind";
-import { executeDriver } from "./probe";
+import { HORIZON_BIN_DIR, HORIZON_PROC_NET_TCP, VESSEL_ID } from "./config";
+import { boundShapes, effectiveEndpointKey, observedTargets, resolveDiscovery, writeWalRow, type BoundShape } from "./bind";
+import { executeDriver, TEMPLATE_PARAM_RE } from "./probe";
 import { verifyServedCapabilities } from "./capabilities";
 
 type Row = Record<string, unknown> & { id: string; seq: number; shape: string };
@@ -35,15 +35,37 @@ export function canonicalDigest(data: unknown): string {
   return createHash("sha256").update(norm ?? "").digest("hex");
 }
 
+function previewValue(data: unknown): unknown {
+  if (typeof data === "string") return data.slice(0, 600);
+  if (Array.isArray(data)) {
+    let n = Math.min(data.length, 5);
+    while (n > 1 && JSON.stringify(data.slice(0, n)).length > 1200) n--;
+    if (n >= 0 && JSON.stringify(data.slice(0, n)).length <= 1200) return data.slice(0, n);
+  }
+  const s = JSON.stringify(data);
+  if (s && s.length <= 1200) return data;
+  return (s ?? "").slice(0, 1200);
+}
+
 function previewText(data: unknown): string {
-  const s = typeof data === "string" ? data.trim() : JSON.stringify(data);
+  const pv = previewValue(data);
+  const s = typeof pv === "string" ? pv.trim() : JSON.stringify(pv);
   return (s ?? "").slice(0, 320);
 }
 
-function previewValue(data: unknown): unknown {
-  if (typeof data === "string") return data.slice(0, 600);
-  const s = JSON.stringify(data);
-  return s && s.length <= 1200 ? data : (s ?? "").slice(0, 1200);
+function hasRequiredTemplateParams(b: { target?: string; driver_spec: { path_template?: string; path?: string; body_template?: string; send_template?: string; argv_template?: string[]; args?: string[] }; input_schema?: Record<string, unknown> }): boolean {
+  const req = (b.input_schema as { required?: unknown } | undefined)?.required;
+  if (Array.isArray(req) && req.length > 0) return true;
+  const tpls = [
+    b.target,
+    b.driver_spec.path_template,
+    b.driver_spec.path,
+    b.driver_spec.body_template,
+    b.driver_spec.send_template,
+    ...(Array.isArray(b.driver_spec.argv_template) ? b.driver_spec.argv_template : []),
+    ...(Array.isArray(b.driver_spec.args) ? b.driver_spec.args : []),
+  ];
+  return tpls.some((t) => typeof t === "string" && new RegExp(TEMPLATE_PARAM_RE.source).test(t));
 }
 
 export function parseProcNetTcp(txt: string): number[] {
@@ -61,10 +83,10 @@ export function parseProcNetTcp(txt: string): number[] {
   return [...ports].sort((a, b) => a - b);
 }
 
-export function discoverAmbientTargets(binDir = HORIZON_BIN_DIR): Array<{ target: string; kind: "http" | "cli"; slug: string }> {
+export function discoverAmbientTargets(binDir = HORIZON_BIN_DIR, procNetTcpPath = HORIZON_PROC_NET_TCP): Array<{ target: string; kind: "http" | "cli"; slug: string }> {
   const out: Array<{ target: string; kind: "http" | "cli"; slug: string }> = [];
   try {
-    const ports = parseProcNetTcp(readFileSync("/proc/net/tcp", "utf8"));
+    const ports = parseProcNetTcp(readFileSync(procNetTcpPath, "utf8"));
     for (const p of ports) out.push({ target: `http://127.0.0.1:${p}`, kind: "http", slug: `tcp-${p}` });
   } catch { /* non-linux test env */ }
   if (existsSync(binDir)) {
@@ -251,7 +273,38 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
 
   const polled: Array<Record<string, unknown>> = [];
   let novelty = 0;
+  const noveltyAskIds = new Set(noveltyAsks.map((w) => w.id));
+  const rawSelsById = new Map(unwrapRows(sRes.body).map((s) => [s.id, s]));
   for (const b of readBounds) {
+    if (hasRequiredTemplateParams(b) || b.bound_root_id !== undefined) continue;
+    const checkSel = b.origin_selection_ref ?? b.bind_selection_ref;
+    if (checkSel) {
+      let selRow = rawSelsById.get(checkSel);
+      if (!selRow) {
+        const sr = await resolveDiscovery({ type: "record_read", ids: [checkSel] });
+        selRow = unwrapRows(sr.body)[0];
+      }
+      b.bound_root_id = typeof selRow?.root === "string" ? selRow.root : "";
+    } else {
+      b.bound_root_id = "";
+    }
+  }
+  const isBoundUnderNovelty = (b: BoundShape): boolean =>
+    Boolean((b.bound_root_id && noveltyAskIds.has(b.bound_root_id)) || (b.origin_input_refs ?? []).some((id) => noveltyAskIds.has(id)));
+  const paramEndpointPatterns: RegExp[] = [];
+  for (const p of readBounds) {
+    if (!hasRequiredTemplateParams(p)) continue;
+    const ek = effectiveEndpointKey(p.target, p.driver_spec);
+    if (!ek.includes("{}")) continue;
+    const reStr = "^" + ek.split("{}").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/?#:]+") + "$";
+    paramEndpointPatterns.push(new RegExp(reStr));
+  }
+  const isConcreteInstanceOfParamBound = (b: BoundShape): boolean =>
+    paramEndpointPatterns.some((re) => re.test(effectiveEndpointKey(b.target, b.driver_spec)));
+  const pollableBounds = readBounds.filter(
+    (b) => !hasRequiredTemplateParams(b) && !isBoundUnderNovelty(b) && !isConcreteInstanceOfParamBound(b),
+  );
+  for (const b of pollableBounds) {
     const live = await executeDriver(b.target, b.driver_spec, Object.create(null), false);
     const ok = live.status === 200 && live.body.ok === true;
     const data = ok ? live.body.sample_output : undefined;
@@ -340,9 +393,14 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
         }, "detector");
         continue;
       }
+      const INTERNAL_METADATA_CALLS = new Set([
+        "call/record_read", "call/record_summary", "call/uiViewState", "call/human_surface:ui_view",
+        "call/vesselRegistry", "call/vesselList", "call/vesselCapability",
+        "call/shapeProducers", "call/shapeDescriptions",
+      ]);
       const ans = answers.filter((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0).at(-1);
       if (ans && !gradedRefs.has(ans.id)) {
-        const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)))
+        const hadWalkCall = sels.some((s) => !INTERNAL_METADATA_CALLS.has(String(s.a ?? "").split("@")[0]!) && s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)))
           || uiViews.some((u) => u.seq > ask.seq && (String(u.root) === ask.id || [u.input_refs ?? []].flat().map(String).includes(ask.id)));
         if (!hadWalkCall && ask.seq > after_seq) {
           await writeWalRow({
