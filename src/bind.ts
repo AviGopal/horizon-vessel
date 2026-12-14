@@ -2,6 +2,7 @@ import { DISCOVERY_ENDPOINT, METABOB_API_KEY, VESSEL_ENDPOINT, VESSEL_ID } from 
 import { executeDriver, lastProbedSpec, type DriverSpec } from "./probe";
 
 export interface BoundShape {
+  id?: string;
   shape_name: string;
   answer_shape: string;
   target: string;
@@ -10,6 +11,7 @@ export interface BoundShape {
   mutates: boolean;
   description: string;
   bind_selection_ref?: string;
+  input_refs?: string[];
 }
 
 const RESERVED = new Set([
@@ -37,9 +39,15 @@ export async function resolveDiscovery(pointer: Record<string, unknown>): Promis
   }
 }
 
-export async function writeWalRow(row: Record<string, unknown>, role: "walk" | "detector" = "detector"): Promise<boolean> {
+export async function writeWalRowWithId(row: Record<string, unknown>, role: "walk" | "detector" = "detector"): Promise<{ ok: boolean; id?: string }> {
   const res = await resolveDiscovery({ type: "record_write", row: { input_refs: [], ...row }, writer: VESSEL_ID, role });
-  return res.ok;
+  const body = res.body as { id?: unknown; content?: { id?: unknown } } | null;
+  const id = typeof body?.content?.id === "string" ? body.content.id : typeof body?.id === "string" ? body.id : undefined;
+  return { ok: res.ok, ...(id ? { id } : {}) };
+}
+
+export async function writeWalRow(row: Record<string, unknown>, role: "walk" | "detector" = "detector"): Promise<boolean> {
+  return (await writeWalRowWithId(row, role)).ok;
 }
 
 export function buildRegistrationPayload(): Record<string, unknown> {
@@ -132,10 +140,21 @@ export async function registerWithDiscovery(): Promise<boolean> {
 
 export async function replayBoundShapes(): Promise<number> {
   const res = await resolveDiscovery({ type: "record_read", shape: "boundShape" });
-  const rows = Array.isArray(res.body) ? res.body : Array.isArray((res.body as { content?: unknown })?.content) ? ((res.body as { content: unknown[] }).content) : [];
-  for (const raw of rows as Array<Record<string, unknown>>) {
+  const rows = (Array.isArray(res.body) ? res.body : Array.isArray((res.body as { content?: unknown })?.content) ? ((res.body as { content: unknown[] }).content) : []) as Array<Record<string, unknown>>;
+  rows.sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+  for (const raw of rows) {
     if (typeof raw.shape_name === "string" && typeof raw.target === "string" && typeof raw.driver_spec === "object" && raw.driver_spec !== null) {
+      const prev = boundShapes.get(raw.shape_name);
+      const rawRefs = Array.isArray(raw.input_refs) ? raw.input_refs.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+      const mergedRefs = [...new Set([...(prev?.input_refs ?? []), ...rawRefs])];
+      const selRef = typeof raw.bind_selection_ref === "string" && raw.bind_selection_ref
+        ? raw.bind_selection_ref
+        : typeof raw.selection_ref === "string" && raw.selection_ref
+          ? raw.selection_ref
+          : prev?.bind_selection_ref;
+      const rowId = typeof raw.id === "string" && raw.id ? raw.id : prev?.id;
       boundShapes.set(raw.shape_name, {
+        ...(rowId ? { id: rowId } : {}),
         shape_name: raw.shape_name,
         answer_shape: typeof raw.answer_shape === "string" ? raw.answer_shape : `${raw.shape_name}Result`,
         target: raw.target,
@@ -143,7 +162,8 @@ export async function replayBoundShapes(): Promise<number> {
         input_schema: (raw.input_schema && typeof raw.input_schema === "object" ? raw.input_schema : { type: "object", properties: {} }) as Record<string, unknown>,
         mutates: raw.mutates === true,
         description: typeof raw.description === "string" ? raw.description : "",
-        ...(typeof raw.bind_selection_ref === "string" ? { bind_selection_ref: raw.bind_selection_ref } : {}),
+        ...(selRef ? { bind_selection_ref: selRef } : {}),
+        ...(mergedRefs.length > 0 ? { input_refs: mergedRefs } : {}),
       });
       if (raw.mutates !== true) observedTargets.add(raw.target);
     }
@@ -175,15 +195,20 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
     return { status: 422, body: { error: "shape_bind requires passing target_probe verification", probe: probe.body } };
   }
   const bindSelRef = typeof pointer.selection_ref === "string" && pointer.selection_ref ? pointer.selection_ref : undefined;
+  const inputRefs = Array.isArray(pointer.input_refs)
+    ? [...new Set(pointer.input_refs.filter((x): x is string => typeof x === "string" && x.length > 0))]
+    : [];
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
     mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? pointer.description : `Bound ${name} for ${target}`,
     ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
+    ...(inputRefs.length > 0 ? { input_refs: inputRefs } : {}),
   };
+  const written = await writeWalRowWithId({ shape: "boundShape", ...entry, input_refs: inputRefs }, "detector");
+  if (written.id) entry.id = written.id;
   boundShapes.set(name, entry);
   if (!entry.mutates) observedTargets.add(target);
-  await writeWalRow({ shape: "boundShape", ...entry }, "detector");
   const registered = await registerWithDiscovery();
   return { status: 200, body: { shape: "boundShape", shape_name: name, answer_shape: ans, target, mutates: entry.mutates, registered } };
 }

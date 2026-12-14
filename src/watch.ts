@@ -11,6 +11,7 @@ const SKIP_PORTS = new Set([22, 6379, 8000]);
 const VOLATILE_KEYS = new Set(["timestamp", "generated_at", "fetched_at", "server_time", "request_id", "cf_ray"]);
 
 export const lastObservedDigests = new Map<string, string>();
+export const lastEmittedDigests = new Map<string, string>();
 
 function stripVolatile(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(stripVolatile);
@@ -141,7 +142,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
   const after_seq = Math.max(0, Number.isFinite(head) ? head - 2000 : 0);
 
-  const [gRes, hRes, sRes, fRes, obsRes, wcRes, ansRes, outRes] = await Promise.all([
+  const [gRes, hRes, sRes, fRes, obsRes, wcRes, ansRes, outRes, expRes, uiRes, descRes] = await Promise.all([
     resolveDiscovery({ type: "record_read", shape: "gap", stored: true }),
     resolveDiscovery({ type: "record_read", shape: "hop", where: { phase: "ended" }, after_seq }),
     resolveDiscovery({ type: "record_read", shape: "selection", after_seq }),
@@ -150,6 +151,9 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     resolveDiscovery({ type: "record_read", shape: "world_changed", where: { role: "detector", writer: VESSEL_ID } }),
     resolveDiscovery({ type: "record_read", shape: "answer", where: { role: "described" }, after_seq }),
     resolveDiscovery({ type: "record_read", shape: "outcome" }),
+    resolveDiscovery({ type: "record_read", shape: "exposure", after_seq }),
+    resolveDiscovery({ type: "record_read", shape: "uiViewState", after_seq }),
+    resolveDiscovery({ type: "record_read", where: { role: "described" }, after_seq }),
   ]);
   for (const o of unwrapRows(obsRes.body)) {
     const sh = typeof o.bound_shape === "string" ? o.bound_shape : "";
@@ -216,16 +220,34 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   }
 
   const noveltyAsks = unwrapRows(wcRes.body);
+  const answers = unwrapRows(ansRes.body).sort((a, b) => a.seq - b.seq);
+  const exposures = unwrapRows(expRes.body);
+  const uiViews = unwrapRows(uiRes.body);
+  const describedRows = unwrapRows(descRes.body);
   const gradedRefs = new Set(
     unwrapRows(outRes.body)
       .filter((o) => o.role === "person" || o.role === "detector")
       .flatMap((o) => [o.input_refs ?? []].flat().map(String)),
   );
-  const unconsumedBoundShapes = new Set(
+  const stalledAskIds = new Set(
+    unwrapRows(fRes.body)
+      .filter((f) => f.role === "walk" && f.ends === "stall" && typeof f.root === "string")
+      .map((f) => String(f.root)),
+  );
+  const hasAnswerFor = (ask: Row): boolean =>
+    answers.some((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0);
+  const inFlightBoundShapes = new Set(
     noveltyAsks
-      .filter((w) => !gradedRefs.has(w.id) && typeof w.bound_shape === "string" && w.bound_shape !== "")
+      .filter((w) =>
+        !gradedRefs.has(w.id)
+        && !stalledAskIds.has(w.id)
+        && typeof w.bound_shape === "string" && w.bound_shape !== ""
+        && (head - w.seq) < 200
+        && !hasAnswerFor(w),
+      )
       .map((w) => String(w.bound_shape)),
   );
+  const newlyEmittedByBound = new Set<string>();
 
   const polled: Array<Record<string, unknown>> = [];
   let novelty = 0;
@@ -242,24 +264,33 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       const prevDigest = lastObservedDigests.get(b.shape_name);
       if (prevDigest === undefined) {
         lastObservedDigests.set(b.shape_name, digest);
+        lastEmittedDigests.set(b.shape_name, digest);
         if (doWrite) {
           await writeWalRow({ shape: "horizonObservation", bound_shape: b.shape_name, target: b.target, digest, baseline: true }, "detector");
         }
-      } else if (prevDigest !== digest) {
-        changed = true;
-        lastObservedDigests.set(b.shape_name, digest);
-        if (doWrite) {
-          await writeWalRow({ shape: "horizonObservation", bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevDigest }, "detector");
-          if (!unconsumedBoundShapes.has(b.shape_name)) {
-            const w = await writeWalRow({
-              shape: "world_changed",
-              what: `External target ${b.target} (${b.shape_name}) published updated content: ${previewText(data)}`,
-              bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevDigest, observed: previewValue(data),
-            }, "detector");
-            if (w) {
-              novelty++;
-              unconsumedBoundShapes.add(b.shape_name);
-            }
+      } else {
+        const digestChanged = prevDigest !== digest;
+        if (digestChanged) {
+          changed = true;
+          lastObservedDigests.set(b.shape_name, digest);
+          if (doWrite) {
+            await writeWalRow({ shape: "horizonObservation", bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevDigest }, "detector");
+          }
+        }
+        const prevEmitted = lastEmittedDigests.get(b.shape_name) ?? prevDigest;
+        if (doWrite && prevEmitted !== digest && !inFlightBoundShapes.has(b.shape_name)) {
+          const lineageRefs = [...new Set([b.id, ...(b.input_refs ?? [])].filter((x): x is string => typeof x === "string" && x.length > 0))];
+          const w = await writeWalRow({
+            shape: "world_changed",
+            what: `External target ${b.target} (${b.shape_name}) published updated content: ${previewText(data)}`,
+            bound_shape: b.shape_name, target: b.target, digest, prev_digest: prevEmitted, observed: previewValue(data),
+            input_refs: lineageRefs,
+          }, "detector");
+          if (w) {
+            novelty++;
+            lastEmittedDigests.set(b.shape_name, digest);
+            inFlightBoundShapes.add(b.shape_name);
+            newlyEmittedByBound.add(b.shape_name);
           }
         }
       }
@@ -293,13 +324,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
 
   let verifiedNovelty = 0;
   if (doWrite) {
-    const answers = unwrapRows(ansRes.body).sort((a, b) => a.seq - b.seq);
     const allSelsRaw = unwrapRows(sRes.body).filter((s) => s.role === "walk" && !failedSels.has(s.id));
-    const stalledAskIds = new Set(
-      unwrapRows(fRes.body)
-        .filter((f) => f.role === "walk" && f.ends === "stall" && typeof f.root === "string")
-        .map((f) => String(f.root)),
-    );
     const latestSeqByBound = new Map<string, number>();
     for (const w of noveltyAsks) {
       const bs = typeof w.bound_shape === "string" ? w.bound_shape : "";
@@ -308,31 +333,57 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     for (const ask of noveltyAsks) {
       if (gradedRefs.has(ask.id)) continue;
       const bs = typeof ask.bound_shape === "string" ? ask.bound_shape : "";
-      const superseded = bs !== "" && (latestSeqByBound.get(bs) ?? -1) > ask.seq;
-      if (superseded || stalledAskIds.has(ask.id)) {
+      const superseded = bs !== "" && ((latestSeqByBound.get(bs) ?? -1) > ask.seq || newlyEmittedByBound.has(bs));
+      if (stalledAskIds.has(ask.id)) {
         await writeWalRow({
-          shape: "outcome", r: 0, root: ask.id, why: superseded ? "superseded_novelty_ask" : "episode_stalled", input_refs: [ask.id],
+          shape: "outcome", r: 0, root: ask.id, why: "episode_stalled", input_refs: [ask.id],
         }, "detector");
         continue;
       }
       const ans = answers.filter((a) => a.seq > ask.seq && (String(a.root) === ask.id || [a.input_refs ?? []].flat().map(String).includes(ask.id)) && typeof a.text === "string" && a.text.trim().length > 0).at(-1);
-      if (!ans || gradedRefs.has(ans.id)) continue;
-      const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)));
-      if (!hadWalkCall) {
-        await writeWalRow({
-          shape: "outcome", r: 0, root: ask.id, why: "unconsumed_noop_answer", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
-        }, "detector");
+      if (ans && !gradedRefs.has(ans.id)) {
+        const hadWalkCall = sels.some((s) => s.seq > ask.seq && s.seq <= ans.seq && (String(s.root) === ask.id || [s.pool_refs, s.input_refs].flat().map(String).includes(ask.id)))
+          || uiViews.some((u) => u.seq > ask.seq && (String(u.root) === ask.id || [u.input_refs ?? []].flat().map(String).includes(ask.id)));
+        if (!hadWalkCall && ask.seq > after_seq) {
+          await writeWalRow({
+            shape: "outcome", r: 0, root: ask.id, why: "unconsumed_noop_answer", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
+          }, "detector");
+          continue;
+        }
+        const askOutputs = new Set<string>([
+          ans.id,
+          ...answers.filter((a) => String(a.root) === ask.id).map((a) => a.id),
+          ...describedRows.filter((d) => String(d.root) === ask.id || [d.input_refs ?? []].flat().map(String).includes(ask.id)).map((d) => d.id),
+          ...uiViews.filter((u) => String(u.root) === ask.id || [u.input_refs ?? []].flat().map(String).includes(ask.id)).map((u) => u.id),
+        ]);
+        const downstreamConsumed = allSelsRaw.some((s) =>
+          s.seq > ans.seq && String(s.root ?? "") !== ask.id && [s.input_refs, s.pool_refs].flat().map(String).some((ref) => askOutputs.has(ref)),
+        ) || exposures.some((e) => {
+          if (e.role !== "person" || e.seq <= ask.seq) return false;
+          const refs = [e.input_refs ?? []].flat().map(String);
+          const shownIds = Array.isArray(e.shown) ? (e.shown as Array<{ id?: unknown }>).map((x) => String(x?.id ?? "")) : [];
+          return refs.some((ref) => askOutputs.has(ref)) || shownIds.some((id) => askOutputs.has(id));
+        });
+        if (downstreamConsumed) {
+          const ok = await writeWalRow({
+            shape: "outcome", r: 1, root: ask.id, event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
+          }, "detector");
+          if (ok) verifiedNovelty++;
+          continue;
+        }
+        if (superseded) {
+          await writeWalRow({
+            shape: "outcome", r: 0, root: ask.id, why: "superseded_novelty_ask", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
+          }, "detector");
+          continue;
+        }
         continue;
       }
-      const askOutputs = new Set([ans.id, ...answers.filter((a) => String(a.root) === ask.id).map((a) => a.id)]);
-      const downstreamConsumed = allSelsRaw.some((s) =>
-        s.seq > ans.seq && String(s.root ?? "") !== ask.id && [s.input_refs, s.pool_refs].flat().map(String).some((ref) => askOutputs.has(ref)),
-      );
-      if (!downstreamConsumed) continue;
-      const ok = await writeWalRow({
-        shape: "outcome", r: 1, root: ask.id, event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
-      }, "detector");
-      if (ok) verifiedNovelty++;
+      if (superseded) {
+        await writeWalRow({
+          shape: "outcome", r: 0, root: ask.id, why: "superseded_novelty_ask", input_refs: [ask.id],
+        }, "detector");
+      }
     }
   }
 
