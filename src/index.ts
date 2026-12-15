@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { DISCOVERY_ENDPOINT, HOST, METABOB_API_KEY, PORT, VESSEL_ID } from "./config";
 import { inspectTarget } from "./inspect";
 import { probeTarget } from "./probe";
-import { bindShape, boundShapes, executeBoundShape, observedTargets, registerWithDiscovery, replayBoundShapes } from "./bind";
+import { bindShape, boundShapes, executeBoundShape, observedTargets, registerWithDiscovery, replayBoundShapes, resolveDiscovery } from "./bind";
+import { graduatedResolvers, loadGraduatedResolvers } from "./graduated/index";
 import { runWatch } from "./watch";
 import { verifyServedCapabilities } from "./capabilities";
 
@@ -26,6 +27,7 @@ app.get("/health", (c) => c.json({
   service: "horizon-vessel",
   vessel_id: VESSEL_ID,
   bound_shapes: boundShapes.size,
+  graduated_shapes: graduatedResolvers.size,
   timestamp: new Date().toISOString(),
 }));
 
@@ -53,6 +55,18 @@ app.post("/resolve", async (c) => {
     const out = await runWatch(pointer);
     return c.json(out.body, out.status as 200);
   }
+  if (graduatedResolvers.has(shape)) {
+    const grad = graduatedResolvers.get(shape)!;
+    try {
+      const out = await Promise.race([
+        grad.run(pointer, { resolve: resolveDiscovery, executeBound: executeBoundShape }),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`graduated resolver ${shape} timed out after 15s`)), 15_000)),
+      ]);
+      return c.json({ shape: grad.answer_shape, ok: true, ...out }, 200);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err), ok: false }, 500);
+    }
+  }
   if (boundShapes.has(shape)) {
     const out = await executeBoundShape(shape, pointer);
     return c.json(out.body, out.status as 200);
@@ -61,6 +75,7 @@ app.post("/resolve", async (c) => {
 });
 
 async function start(): Promise<void> {
+  await loadGraduatedResolvers();
   await replayBoundShapes();
   await registerWithDiscovery();
   void verifyServedCapabilities().catch(() => {});

@@ -1,6 +1,7 @@
 import { DISCOVERY_ENDPOINT, METABOB_API_KEY, VESSEL_ENDPOINT, VESSEL_ID } from "./config";
 import { candidateNamesFor } from "./inspect";
 import { executeDriver, lastProbedSampleArgs, lastProbedSpec, TEMPLATE_PARAM_RE, type DriverSpec } from "./probe";
+import { graduatedResolvers } from "./graduated/index";
 
 export interface BoundShape {
   id?: string;
@@ -57,12 +58,12 @@ export async function writeWalRow(row: Record<string, unknown>, role: "walk" | "
 export function buildRegistrationPayload(): Record<string, unknown> {
   const shape_inputs: Record<string, unknown> = {
     target_inspect: {
-      type: "object", required: ["target"],
+      type: "object", required: ["target"], "x-pure-read": true,
       description: "Inspect an external HTTP URL, TCP endpoint, or CLI binary read-only.",
       properties: { target: { type: "string", minLength: 1 }, kind: { enum: ["http", "cli", "tcp"] }, path: { type: "string" }, args: { type: "array", items: { type: "string" } }, send: { type: "string" } },
     },
     target_probe: {
-      type: "object", required: ["target", "driver_spec"], additionalProperties: false,
+      type: "object", required: ["target", "driver_spec"], additionalProperties: false, "x-pure-read": true,
       description: "Empirically probe a candidate driver_spec against an external target read-only.",
       properties: { target: { type: "string", minLength: 1 }, sample_args: { type: "object" }, driver_spec: {
         type: "object", required: ["kind"], additionalProperties: false,
@@ -82,7 +83,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
       } },
     },
     shape_bind: {
-      type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false,
+      type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false, "x-mutates": true,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
       properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: {
         type: "object", required: ["kind"], additionalProperties: false,
@@ -103,6 +104,9 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     },
     target_watch: {
       type: "object",
+      "x-introspection": true,
+      "x-mutates": true,
+      "x-requires-any": [{ shape: "arm" }, { shape: "gap" }, { role: "owner" }],
       description: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
       properties: { write: { type: "boolean" } },
     },
@@ -118,9 +122,15 @@ export function buildRegistrationPayload(): Record<string, unknown> {
   };
   const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
   for (const b of boundShapes.values()) {
-    shape_inputs[b.shape_name] = b.input_schema;
+    shape_inputs[b.shape_name] = { ...b.input_schema, ...(b.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
     shape_answers[b.shape_name] = b.answer_shape;
     if (b.description) shape_descriptions[b.shape_name] = b.description;
+  }
+  for (const g of graduatedResolvers.values()) {
+    shape_inputs[g.shape_name] = { ...g.input_schema, ...(g.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
+    shape_answers[g.shape_name] = g.answer_shape;
+    shape_descriptions[g.shape_name] = g.description;
+    if (Array.isArray(g.consumes) && g.consumes.length > 0) shape_consumes[g.shape_name] = g.consumes;
   }
   return {
     vesselId: VESSEL_ID, vesselName: "horizon-vessel", version: "0.1.0", endpoint: VESSEL_ENDPOINT,

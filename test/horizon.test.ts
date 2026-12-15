@@ -247,3 +247,130 @@ test("[MUST-FAIL] runWatch detects external content-digest novelty without false
     feedSrv.stop(true);
   }
 });
+
+test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-written graduated resolvers, dynamic graduated loader + 24/7 3-gate unattended grading", async () => {
+  const { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const watchSrc = readFileSync(new URL("../src/watch.ts", import.meta.url), "utf8");
+  expect(watchSrc).not.toContain("INTERNAL_METADATA_CALLS");
+
+  const gradDir = new URL("../src/graduated", import.meta.url).pathname;
+  const shippedGrad = readdirSync(gradDir).filter((f) => f !== "index.ts" && !f.startsWith("."));
+  expect(shippedGrad).toEqual([]);
+
+  // Dynamic graduated resolver loader executes Promise.all fan-out natively via /resolve
+  const { graduatedResolvers, loadGraduatedResolvers } = await import("../src/graduated/index");
+  const { app } = await import("../src/index");
+  const tmpDir = mkdtempSync(join(tmpdir(), "grad-test-"));
+  try {
+    writeFileSync(
+      join(tmpDir, "demo_batch.ts"),
+      `export default {
+        shape_name: "demo_batch_resolver",
+        answer_shape: "demoBatchResult",
+        description: "Batch resolve items",
+        input_schema: { type: "object", required: ["ids"], properties: { ids: { type: "array", items: { type: "number" } } } },
+        run: async (args) => {
+          const ids = Array.isArray(args.ids) ? args.ids : [];
+          const items = await Promise.all(ids.map(async (id) => ({ id, doubled: Number(id) * 2 })));
+          return { count: items.length, items };
+        },
+      };\n`,
+    );
+    const loaded = await loadGraduatedResolvers(tmpDir);
+    expect(loaded.map((r) => r.shape_name)).toContain("demo_batch_resolver");
+    const res = await app.request("/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pointer: { type: "demo_batch_resolver", ids: [3, 7] } }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { shape: string; ok: boolean; count: number; items: Array<{ id: number; doubled: number }> };
+    expect(body).toEqual({ shape: "demoBatchResult", ok: true, count: 2, items: [{ id: 3, doubled: 6 }, { id: 7, doubled: 14 }] });
+  } finally {
+    graduatedResolvers.delete("demo_batch_resolver");
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 24/7 3-Gate unattended grading with ZERO browser exposures
+  const { runWatch, computeWorldDelta } = await import("../src/watch");
+  expect(computeWorldDelta([101, 102], [102, 103, 104]).added).toEqual([103, 104]);
+
+  const realFetch = globalThis.fetch;
+  const wal: Array<Record<string, unknown>> = [];
+  let seq = 0;
+  const pushRow = (r: Record<string, unknown>) => {
+    const row = { id: `r-${++seq}`, seq, ...r };
+    wal.push(row);
+    return row;
+  };
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes("/resolve")) {
+      const p = (JSON.parse(String(init?.body ?? "{}")) as { pointer?: Record<string, unknown> }).pointer ?? {};
+      if (p.type === "record_write") {
+        const row = pushRow({ ...(p.row as Record<string, unknown>), writer: p.writer, role: p.role });
+        return Response.json({ content: row });
+      }
+      if (p.type === "shapeDescriptions") {
+        return Response.json({
+          content: {
+            shape_inputs: {
+              record_read: { type: "object", "x-introspection": true },
+              ext_item: { type: "object", "x-pure-read": true },
+            },
+            shape_answers: { record_read: "recordReadResult", ext_item: "extItemResult" },
+          },
+        });
+      }
+      if (p.head === true) return Response.json({ content: { at_seq: seq } });
+      if (p.shape === "hop" && (p.where as any)?.phase === "ended") return Response.json({ content: wal.filter((r) => r.shape === "hop" && r.phase === "ended") });
+      if (p.shape === "hop" && (p.where as any)?.phase === "started") return Response.json({ content: wal.filter((r) => r.shape === "hop" && r.phase === "started") });
+      if (p.shape) return Response.json({ content: wal.filter((r) => r.shape === p.shape) });
+      if ((p.where as any)?.role === "walk") return Response.json({ content: wal.filter((r) => r.role === "walk") });
+      if ((p.where as any)?.role === "described") return Response.json({ content: wal.filter((r) => r.role === "described") });
+      return Response.json({ content: [] });
+    }
+    return realFetch(url as any, init);
+  }) as typeof fetch;
+
+  try {
+    // Case 1: Introspection-only call -> r=0 (uncited_or_unprobed_external_state)
+    const ask1 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 501", delta: { added: [501], changed_keys: [] } });
+    const sel1 = pushRow({ shape: "selection", role: "walk", root: ask1.id, a: "call/record_read" });
+    pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel1.id, output: { rows: [] } });
+    pushRow({ shape: "answer", role: "described", root: ask1.id, input_refs: [ask1.id], text: "Saw 501" });
+
+    // Case 2: External call queries stale ID 100 instead of delta 502 -> r=0 (missed_world_delta)
+    const ask2 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 502", delta: { added: [502], changed_keys: [] } });
+    const sel2 = pushRow({ shape: "selection", role: "walk", root: ask2.id, a: "call/ext_item" });
+    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel2.id, pointer_type: "ext_item", args: { id: 100 } });
+    const hop2 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel2.id, output: { shape: "extItemResult", title: "Old Story 100" } });
+    pushRow({ shape: "answer", role: "described", root: ask2.id, input_refs: [ask2.id, hop2.id], text: "Old Story 100" });
+
+    // Case 3: External call queries delta 503, but answer parrots ask without novel title -> r=0 (no_novel_external_evidence)
+    const ask3 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 503", delta: { added: [503], changed_keys: [] } });
+    const sel3 = pushRow({ shape: "selection", role: "walk", root: ask3.id, a: "call/ext_item" });
+    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel3.id, pointer_type: "ext_item", args: { id: 503 } });
+    const hop3 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel3.id, output: { shape: "extItemResult", title: "Quantum Compiler Breakthrough" } });
+    pushRow({ shape: "answer", role: "described", root: ask3.id, input_refs: [ask3.id, hop3.id], text: "New item 503 was published." });
+
+    // Case 4: Grounded unattended resolution of delta 504 with cited output & novel title -> r=1 (verified_external_evidence)
+    const ask4 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 504", delta: { added: [504], changed_keys: [] } });
+    const sel4 = pushRow({ shape: "selection", role: "walk", root: ask4.id, a: "call/ext_item" });
+    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel4.id, pointer_type: "ext_item", args: { id: 504 } });
+    const hop4 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel4.id, output: { shape: "extItemResult", title: "Distributed Consensus Paper" } });
+    pushRow({ shape: "answer", role: "described", root: ask4.id, input_refs: [ask4.id, hop4.id], text: "Item 504 is Distributed Consensus Paper." });
+
+    const res = await runWatch({ type: "target_watch", write: true });
+    expect(res.body.verified_novelty).toBe(1);
+    const outs = wal.filter((r) => r.shape === "outcome" && r.role === "detector");
+    expect(outs.find((o) => o.root === ask1.id)).toMatchObject({ r: 0, why: "uncited_or_unprobed_external_state" });
+    expect(outs.find((o) => o.root === ask2.id)).toMatchObject({ r: 0, why: "missed_world_delta" });
+    expect(outs.find((o) => o.root === ask3.id)).toMatchObject({ r: 0, why: "no_novel_external_evidence" });
+    expect(outs.find((o) => o.root === ask4.id)).toMatchObject({ r: 1, why: "verified_external_evidence" });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
