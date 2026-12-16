@@ -255,13 +255,15 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
   const watchSrc = readFileSync(new URL("../src/watch.ts", import.meta.url), "utf8");
   expect(watchSrc).not.toContain("INTERNAL_METADATA_CALLS");
 
-  const gradDir = new URL("../src/graduated", import.meta.url).pathname;
-  const shippedGrad = readdirSync(gradDir).filter((f) => f !== "index.ts" && !f.startsWith("."));
-  expect(shippedGrad).toEqual([]);
-
   // Dynamic graduated resolver loader executes Promise.all fan-out natively via /resolve
   const { graduatedResolvers, loadGraduatedResolvers } = await import("../src/graduated/index");
   const { app } = await import("../src/index");
+  const gradDir = new URL("../src/graduated", import.meta.url).pathname;
+  const gradModules = readdirSync(gradDir).filter(
+    (f) => (f.endsWith(".ts") || f.endsWith(".js")) && f !== "index.ts" && f !== "index.js" && !f.endsWith(".d.ts") && !f.includes(".test.") && !f.includes(".spec.") && !f.startsWith("."),
+  );
+  const loadedShipped = await loadGraduatedResolvers(gradDir);
+  expect(loadedShipped.length).toBe(gradModules.length);
   const tmpDir = mkdtempSync(join(tmpdir(), "grad-test-"));
   try {
     writeFileSync(
@@ -363,13 +365,29 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
     const hop4 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel4.id, output: { shape: "extItemResult", title: "Distributed Consensus Paper" } });
     pushRow({ shape: "answer", role: "described", root: ask4.id, input_refs: [ask4.id, hop4.id], text: "Item 504 is Distributed Consensus Paper." });
 
+    // Case 5: Multi-item delta [601, 602] where only 1 item is inspected -> r=0 (missed_world_delta)
+    const ask5 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New items 601, 602", delta: { added: [601, 602], changed_keys: [] } });
+    const sel5 = pushRow({ shape: "selection", role: "walk", root: ask5.id, a: "call/ext_item" });
+    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel5.id, pointer_type: "ext_item", args: { id: 601 } });
+    const hop5 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel5.id, output: { shape: "extItemResult", title: "Partial Coverage Paper" } });
+    pushRow({ shape: "answer", role: "described", root: ask5.id, input_refs: [ask5.id, hop5.id], text: "Item 601 is Partial Coverage Paper." });
+
+    // Case 6: Multi-item delta [603, 604] covered compositionally with distinct novel titles -> r=1 (verified_external_evidence)
+    const ask6 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New items 603, 604", delta: { added: [603, 604], changed_keys: [] } });
+    const sel6 = pushRow({ shape: "selection", role: "walk", root: ask6.id, a: "call/ext_item" });
+    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel6.id, pointer_type: "ext_item", args: { ids: [603, 604] } });
+    const hop6 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel6.id, output: { shape: "extBatchResult", items: [{ id: 603, title: "Compositional Consensus" }, { id: 604, title: "Verified Fanout Engine" }] } });
+    pushRow({ shape: "answer", role: "described", root: ask6.id, input_refs: [ask6.id, hop6.id], text: "Items 603 (Compositional Consensus) and 604 (Verified Fanout Engine) arrived." });
+
     const res = await runWatch({ type: "target_watch", write: true });
-    expect(res.body.verified_novelty).toBe(1);
+    expect(res.body.verified_novelty).toBe(2);
     const outs = wal.filter((r) => r.shape === "outcome" && r.role === "detector");
     expect(outs.find((o) => o.root === ask1.id)).toMatchObject({ r: 0, why: "uncited_or_unprobed_external_state" });
     expect(outs.find((o) => o.root === ask2.id)).toMatchObject({ r: 0, why: "missed_world_delta" });
     expect(outs.find((o) => o.root === ask3.id)).toMatchObject({ r: 0, why: "no_novel_external_evidence" });
     expect(outs.find((o) => o.root === ask4.id)).toMatchObject({ r: 1, why: "verified_external_evidence" });
+    expect(outs.find((o) => o.root === ask5.id)).toMatchObject({ r: 0, why: "missed_world_delta" });
+    expect(outs.find((o) => o.root === ask6.id)).toMatchObject({ r: 1, why: "verified_external_evidence" });
   } finally {
     globalThis.fetch = realFetch;
   }

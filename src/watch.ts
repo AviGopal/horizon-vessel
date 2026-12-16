@@ -10,6 +10,11 @@ import { graduatedResolvers } from "./graduated/index";
 type Row = Record<string, unknown> & { id: string; seq: number; shape: string };
 const SKIP_PORTS = new Set([22, 6379, 8000]);
 const VOLATILE_KEYS = new Set(["timestamp", "generated_at", "fetched_at", "server_time", "request_id", "cf_ray"]);
+const ENVELOPE_META_KEYS = new Set([
+  "headers", "content_type", "http_status", "status_code", "default_method",
+  "discovered_read_path", "discovered_read_arg", "response_format",
+  "candidate_shape_name", "candidate_answer_shape", "kind", "ok", "mutates", "target", "url",
+]);
 const HEX64_RE = /^[0-9a-f]{32,64}$/i;
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 
@@ -58,6 +63,12 @@ function extractEmpiricalLeaves(val: unknown, out: string[] = [], depth = 0): st
   if (depth > 5 || out.length >= 80 || val === null || val === undefined) return out;
   if (typeof val === "string") {
     const s = val.trim();
+    if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]"))) {
+      try {
+        extractEmpiricalLeaves(JSON.parse(s), out, depth + 1);
+        return out;
+      } catch { /* fall through to plain string leaf */ }
+    }
     if (s.length >= 4 && !HEX64_RE.test(s) && !ISO_TS_RE.test(s)) out.push(s);
     return out;
   }
@@ -72,7 +83,8 @@ function extractEmpiricalLeaves(val: unknown, out: string[] = [], depth = 0): st
   }
   if (typeof val === "object") {
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (VOLATILE_KEYS.has(k.toLowerCase()) || k === "id" || k === "seq" || k === "t" || k === "writer" || k === "role" || k === "shape" || k === "selection_ref" || k === "call_id" || k === "input_refs" || k === "pool_refs" || k === "root") continue;
+      const kl = k.toLowerCase();
+      if (VOLATILE_KEYS.has(kl) || ENVELOPE_META_KEYS.has(kl) || k === "id" || k === "seq" || k === "t" || k === "writer" || k === "role" || k === "shape" || k === "selection_ref" || k === "call_id" || k === "input_refs" || k === "pool_refs" || k === "root") continue;
       extractEmpiricalLeaves(v, out, depth + 1);
     }
   }
@@ -531,11 +543,12 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
           const deltaAdded = Array.isArray((ask.delta as { added?: unknown } | undefined)?.added)
             ? (ask.delta as { added: Array<string | number> }).added.slice(0, 5).map(String)
             : [];
+          const requiredCoverage = deltaAdded.length > 0 ? Math.min(deltaAdded.length, 2) : 1;
           if (deltaAdded.length > 0) {
             const startedArgsStr = JSON.stringify(startedHops.filter((h) => extSelIds.has(String(h.selection_ref ?? ""))).map((h) => h.args ?? {}));
             const outStr = JSON.stringify(extPayloads);
-            const coveredDelta = deltaAdded.some((tok) => startedArgsStr.includes(tok) || outStr.includes(tok));
-            if (!coveredDelta) {
+            const coveredCount = deltaAdded.filter((tok) => startedArgsStr.includes(tok) || outStr.includes(tok)).length;
+            if (coveredCount < requiredCoverage) {
               await writeWalRow({
                 shape: "outcome", r: 0, root: ask.id, why: "missed_world_delta", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
               }, "detector");
@@ -543,14 +556,20 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
             }
           }
           const askTextBlob = JSON.stringify({ what: ask.what, observed: ask.observed, delta: ask.delta }).toLowerCase();
-          const novelLeaves = [...new Set(extPayloads.flatMap((p) => extractEmpiricalLeaves(p)))]
-            .filter((leaf) => !askTextBlob.includes(leaf.toLowerCase()));
+          const seenLow = new Set<string>();
+          const novelLeaves: string[] = [];
+          for (const leaf of extPayloads.flatMap((p) => extractEmpiricalLeaves(p))) {
+            const low = leaf.toLowerCase();
+            if (askTextBlob.includes(low) || seenLow.has(low)) continue;
+            seenLow.add(low);
+            novelLeaves.push(leaf);
+          }
           const ansLower = String(ans.text).toLowerCase();
-          const groundedNovel = novelLeaves.some((leaf) => {
+          const matchedNovelCount = novelLeaves.filter((leaf) => {
             const low = leaf.toLowerCase();
             return ansLower.includes(low) || (low.length >= 16 && ansLower.includes(low.slice(0, 12)));
-          });
-          if (!groundedNovel) {
+          }).length;
+          if (novelLeaves.length === 0 || matchedNovelCount < Math.min(requiredCoverage, novelLeaves.length)) {
             await writeWalRow({
               shape: "outcome", r: 0, root: ask.id, why: "no_novel_external_evidence", event_ref: ans.id, evidence_refs: [ans.id], input_refs: [ask.id, ans.id],
             }, "detector");
