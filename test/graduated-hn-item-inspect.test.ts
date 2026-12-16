@@ -9,7 +9,7 @@ describe("graduated resolver hz_hn_item_inspect", () => {
     expect(grad?.shape_name).toBe("hz_hn_item_inspect");
     expect(grad?.answer_shape).toBe("targetDescriptor");
 
-    let calledPointer: Record<string, unknown> | null = null;
+    let calledPointer: any = null;
     const res = await grad!.run(
       { item_id: 50907779 },
       {
