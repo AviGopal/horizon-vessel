@@ -392,3 +392,82 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
     globalThis.fetch = realFetch;
   }
 });
+
+test("[MUST-FAIL] buildRegistrationPayload enforces Law-11 placement-free metadata for bound and graduated shapes and rejects colon/hyphen graduated names", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { buildRegistrationPayload, DISCOVERY_ADDRESS_RE } = await import("../src/bind");
+  const { graduatedResolvers, loadGraduatedResolvers } = await import("../src/graduated/index");
+
+  await loadGraduatedResolvers();
+  const tmpDir = mkdtempSync(join(tmpdir(), "grad-law11-"));
+  boundShapes.set("test_law11_bound", {
+    shape_name: "test_law11_bound",
+    answer_shape: "testLaw11BoundOut",
+    target: "https://example.com:8443/v0/item/1.json",
+    driver_spec: { kind: "http", method: "GET", path_template: "/", mutates: false },
+    input_schema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "integer",
+          description: "Fetch via https://example.com:8443/v0/item/1.json or 127.0.0.1:9410/status or [::1]:8080 or records-vessel:8510",
+        },
+      },
+    },
+    mutates: false,
+    description: "Bound test_law11_bound for https://example.com:8443/v0/item/1.json and 127.0.0.1:9410/status",
+  });
+  graduatedResolvers.set("test_law11_grad", {
+    shape_name: "test_law11_grad",
+    answer_shape: "testLaw11GradOut",
+    description: "Graduated resolver calling https://example.com:8443/v0/item/1.json via records-vessel:8510 and [::1]:8080",
+    input_schema: {
+      type: "object",
+      properties: {
+        item_id: {
+          type: "integer",
+          description: "Item from https://example.com:8443/v0/item/1.json (127.0.0.1:9410/status)",
+        },
+      },
+    },
+    mutates: false,
+    run: async () => ({ ok: true }),
+  });
+
+  try {
+    const reg = buildRegistrationPayload() as {
+      shapes: string[];
+      shape_descriptions: Record<string, string>;
+      shape_inputs: Record<string, unknown>;
+      shape_answers: Record<string, string>;
+    };
+    expect(reg.shapes).toContain("test_law11_bound");
+    expect(reg.shapes).toContain("test_law11_grad");
+    for (const s of reg.shapes) {
+      expect(DISCOVERY_ADDRESS_RE.test(reg.shape_descriptions[s] ?? "")).toBe(false);
+      expect(DISCOVERY_ADDRESS_RE.test(JSON.stringify(reg.shape_inputs[s]))).toBe(false);
+      expect(typeof reg.shape_answers[s]).toBe("string");
+    }
+
+    writeFileSync(
+      join(tmpDir, "bad_name.ts"),
+      `export default {
+        shape_name: "bad_shape_name",
+        answer_shape: "bad-answer:1",
+        description: "Invalid answer_shape with hyphen and colon",
+        input_schema: { type: "object", properties: {} },
+        run: async () => ({ ok: true }),
+      };\n`,
+    );
+    const badLoaded = await loadGraduatedResolvers(tmpDir);
+    expect(badLoaded.map((r) => r.shape_name)).not.toContain("bad_shape_name");
+    expect(graduatedResolvers.has("bad_shape_name")).toBe(false);
+  } finally {
+    boundShapes.delete("test_law11_bound");
+    graduatedResolvers.delete("test_law11_grad");
+    graduatedResolvers.delete("bad_shape_name");
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

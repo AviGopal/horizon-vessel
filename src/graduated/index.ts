@@ -23,7 +23,7 @@ const RESERVED_GRADUATED = new Set([
   "selection", "hop", "failure", "activity_template", "shape_schema", "requires", "rhythm", "credits",
 ]);
 
-const SHAPE_NAME_RE = /^[A-Za-z][A-Za-z0-9_:-]{2,63}$/;
+const SHAPE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{2,63}$/;
 
 export const graduatedResolvers = new Map<string, GraduatedResolver>();
 

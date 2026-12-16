@@ -55,6 +55,30 @@ export async function writeWalRow(row: Record<string, unknown>, role: "walk" | "
   return (await writeWalRowWithId(row, role)).ok;
 }
 
+export const DISCOVERY_ADDRESS_RE = /[a-z][a-z0-9+.-]*:\/\/|\b\d{1,3}(?:\.\d{1,3}){3}\b|\[[0-9a-f]*:[0-9a-f:]*\](?::\d{2,5})?|\b[a-z][a-z0-9.-]*:\d{2,5}\b/i;
+const PLACEMENT_TOKEN_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`),;\]]*|\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d{2,5}\b)?(?:\/[^\s"'`),;\]]*)?|\[[0-9a-f]*:[0-9a-f:]*\](?::\d{2,5})?|\b[a-z][a-z0-9.-]*:\d{2,5}\b/gi;
+
+export function stripPlacementAddresses(text: string): string {
+  let out = text;
+  for (let i = 0; i < 4 && DISCOVERY_ADDRESS_RE.test(out); i++) {
+    out = out.replace(PLACEMENT_TOKEN_RE, "<target>");
+  }
+  return out;
+}
+
+export function sanitizeSchemaForRegistration(value: unknown): unknown {
+  if (typeof value === "string") return stripPlacementAddresses(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeSchemaForRegistration(item));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[stripPlacementAddresses(k)] = sanitizeSchemaForRegistration(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function buildRegistrationPayload(): Record<string, unknown> {
   const shape_inputs: Record<string, unknown> = {
     target_inspect: {
@@ -122,14 +146,16 @@ export function buildRegistrationPayload(): Record<string, unknown> {
   };
   const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
   for (const b of boundShapes.values()) {
-    shape_inputs[b.shape_name] = { ...b.input_schema, ...(b.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
+    const cleanSchema = sanitizeSchemaForRegistration(b.input_schema) as Record<string, unknown>;
+    shape_inputs[b.shape_name] = { ...cleanSchema, ...(b.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
     shape_answers[b.shape_name] = b.answer_shape;
-    if (b.description) shape_descriptions[b.shape_name] = b.description;
+    if (b.description) shape_descriptions[b.shape_name] = stripPlacementAddresses(b.description);
   }
   for (const g of graduatedResolvers.values()) {
-    shape_inputs[g.shape_name] = { ...g.input_schema, ...(g.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
+    const cleanSchema = sanitizeSchemaForRegistration(g.input_schema) as Record<string, unknown>;
+    shape_inputs[g.shape_name] = { ...cleanSchema, ...(g.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
     shape_answers[g.shape_name] = g.answer_shape;
-    shape_descriptions[g.shape_name] = g.description;
+    shape_descriptions[g.shape_name] = stripPlacementAddresses(g.description);
     if (Array.isArray(g.consumes) && g.consumes.length > 0) shape_consumes[g.shape_name] = g.consumes;
   }
   return {
@@ -353,7 +379,7 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
     mutates: spec.mutates === true,
-    description: typeof pointer.description === "string" ? pointer.description : `Bound ${name} for ${target}`,
+    description: typeof pointer.description === "string" ? stripPlacementAddresses(pointer.description) : `Bound ${name} (-> ${ans})`,
     ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
     ...(inputRefs.length > 0 ? { input_refs: inputRefs } : {}),
     ...(originSelRef ? { origin_selection_ref: originSelRef } : {}),
