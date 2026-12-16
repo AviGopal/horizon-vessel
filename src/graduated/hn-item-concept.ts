@@ -48,9 +48,13 @@ const resolver: GraduatedResolver = {
       target: `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
     });
     if (!out.ok) return { ok: false, status: out.status, body: out.body };
+    let rawBody: unknown = out.body;
+    if (rawBody && typeof rawBody === "object" && (rawBody as { shape?: unknown }).shape === "targetDescriptor") {
+      rawBody = (rawBody as { body?: unknown }).body;
+    }
     let item: HnItem = {};
     try {
-      item = typeof out.body === "string" ? (JSON.parse(out.body) as HnItem) : ((out.body ?? {}) as HnItem);
+      item = typeof rawBody === "string" ? (JSON.parse(rawBody) as HnItem) : ((rawBody ?? {}) as HnItem);
     } catch {
       item = {};
     }
