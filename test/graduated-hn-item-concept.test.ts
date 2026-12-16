@@ -80,4 +80,40 @@ describe("graduated resolver hz_hn_topstories_item_concept", () => {
     expect(noTitle.ok).toBe(false);
     expect(noTitle.status).toBe(422);
   });
+
+  test("[MUST-FAIL] unwraps targetDescriptor envelope from target_inspect and stores concept", async () => {
+    await loadGraduatedResolvers();
+    const grad = graduatedResolvers.get("hz_hn_topstories_item_concept");
+    expect(grad).toBeDefined();
+    let conceptPointer: any = null;
+    const res = await grad!.run(
+      { item_id: 50917761 },
+      {
+        resolve: async (p) => {
+          if (p.type === "target_inspect") {
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                shape: "targetDescriptor",
+                target: "https://hacker-news.firebaseio.com/v0/item/50917761.json",
+                body: JSON.stringify({
+                  id: 50917761,
+                  title: "10 years after stop training radiologists, AI fails 81-93% of full CT reports",
+                  by: "mbekhit",
+                  score: 521,
+                }),
+              },
+            };
+          }
+          conceptPointer = p;
+          return { ok: true, status: 200, body: { concept_id: "concept_50917761" } };
+        },
+        executeBound: async () => ({ status: 200, body: {} }),
+      },
+    );
+    expect(res).toEqual({ ok: true, status: 200, body: { concept_id: "concept_50917761" } });
+    expect(conceptPointer?.type).toBe("concept_write");
+    expect(String(conceptPointer?.content ?? "")).toContain("10 years after stop training radiologists");
+  });
 });
