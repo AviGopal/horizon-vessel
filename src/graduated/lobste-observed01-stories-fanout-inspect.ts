@@ -45,7 +45,14 @@ const resolver: GraduatedResolver = {
         error: `hz_lobste_rs_observed01_stories_fanout_inspect requires an array observed, got ${JSON.stringify(raw)}`,
       };
     }
-    const ids = [...new Set(PICKED_ENTRIES.map((i) => String(raw[i])).filter((id) => SHORT_ID_RE.test(id)))];
+    const pickId = (v: unknown): string => {
+      if (typeof v === "string") return v;
+      if (v && typeof v === "object" && typeof (v as { short_id?: unknown }).short_id === "string") {
+        return (v as { short_id: string }).short_id;
+      }
+      return "";
+    };
+    const ids = [...new Set(PICKED_ENTRIES.map((i) => pickId(raw[i])).filter((id) => SHORT_ID_RE.test(id)))];
     if (ids.length === 0) {
       return {
         ok: false,
