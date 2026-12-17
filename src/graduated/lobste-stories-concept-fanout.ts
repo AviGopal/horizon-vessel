@@ -80,8 +80,23 @@ const resolver: GraduatedResolver = {
         continue;
       }
       let rawBody: unknown = out.body;
-      if (rawBody && typeof rawBody === "object" && (rawBody as { shape?: unknown }).shape === "targetDescriptor") {
-        rawBody = (rawBody as { body?: unknown }).body;
+      for (let depth = 0; depth < 4; depth++) {
+        if (typeof rawBody === "string") {
+          try {
+            rawBody = JSON.parse(rawBody);
+          } catch {
+            break;
+          }
+        }
+        if (
+          rawBody &&
+          typeof rawBody === "object" &&
+          (rawBody as { shape?: unknown }).shape === "targetDescriptor"
+        ) {
+          rawBody = (rawBody as { body?: unknown }).body;
+          continue;
+        }
+        break;
       }
       let story: LobsteStory = {};
       try {
