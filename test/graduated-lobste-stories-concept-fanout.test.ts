@@ -93,4 +93,34 @@ describe("graduated resolver hz_lobste_rs_stories_concept_fanout", () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe(422);
   });
+
+  test("[MUST-FAIL] unwraps an extra JSON-encoding layer around the targetDescriptor body", async () => {
+    await loadGraduatedResolvers();
+    const grad = graduatedResolvers.get("hz_lobste_rs_stories_concept_fanout");
+    expect(grad).toBeDefined();
+
+    const res = await grad!.run(
+      { short_ids: ["zxir67"] },
+      {
+        resolve: async (p) => {
+          if ((p as any).type === "target_inspect") {
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                shape: "targetDescriptor",
+                body: JSON.stringify({ short_id: "zxir67", title: "Internet Friends" }),
+              }),
+            };
+          }
+          return { ok: true, status: 200, body: { shape: "conceptStored" } };
+        },
+        executeBound: async () => ({ status: 200, body: {} }),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe(200);
+  });
+
 });
