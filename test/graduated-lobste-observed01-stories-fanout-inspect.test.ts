@@ -28,6 +28,6 @@ describe("graduated resolver hz_lobste_rs_observed01_stories_fanout_inspect", ()
     expect(res.ok).toBe(true);
     expect(res.status).toBe(200);
     expect(res.fanout).toBe(2);
-    expect(res.results.map((r: any) => r.short_id)).toEqual(["kq3vpm", "cz1wqp"]);
+    expect((res.results as any[]).map((r: any) => r.short_id)).toEqual(["kq3vpm", "cz1wqp"]);
   });
 });
