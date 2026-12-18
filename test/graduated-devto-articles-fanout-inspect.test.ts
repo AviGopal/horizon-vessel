@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { graduatedResolvers, loadGraduatedResolvers } from "../src/graduated/index";
 
 describe("graduated resolver hz_dev_to_articles_fanout_inspect", () => {
-  test("[MUST-FAIL] discovers hz_dev_to_articles_fanout_inspect and stores resolved-title digests with concept_write", async () => {
+  test("[MUST-FAIL] loadGraduatedResolvers discovers hz_dev_to_articles_fanout_inspect and executes deterministic fanout inspect", async () => {
     await loadGraduatedResolvers();
     const grad = graduatedResolvers.get("hz_dev_to_articles_fanout_inspect");
     expect(grad).toBeDefined();
