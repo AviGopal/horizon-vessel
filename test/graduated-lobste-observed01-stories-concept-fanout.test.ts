@@ -66,6 +66,45 @@ describe("graduated resolver hz_lobste_rs_observed01_stories_concept_fanout", ()
     expect((res as any).results[0].target_status).toBe(200);
   });
 
+  test("[MUST-FAIL] accepts numeric observed entries at 0 and 1 by coercing them to short_id strings", async () => {
+    await loadGraduatedResolvers();
+    const grad = graduatedResolvers.get("hz_lobste_rs_observed01_stories_concept_fanout");
+    expect(grad).toBeDefined();
+
+    const res = await grad!.run(
+      { observed: [50955002, 50956530] },
+      {
+        resolve: async (p) => {
+          const type = (p as any).type;
+          if (type === "target_inspect") {
+            const target = (p as any).target as string;
+            if (target.startsWith("https://lobste.rs/s/")) {
+              const shortId = target.replace("https://lobste.rs/s/", "").replace(".json", "");
+              return {
+                ok: true,
+                status: 200,
+                body: { short_id: shortId, title: `Title ${shortId}` },
+              };
+            }
+            return { ok: true, status: 200, body: {} };
+          }
+          if (type === "concept_write") {
+            return { ok: true, status: 200, body: { shape: "conceptStored" } };
+          }
+          return { ok: true, status: 200, body: {} };
+        },
+        executeBound: async () => ({ status: 200, body: {} }),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe(200);
+    expect((res as any).fanout).toBe(2);
+    expect((res as any).results.map((r: any) => r.short_id)).toEqual(["50955002", "50956530"]);
+    expect((res as any).results.every((r: any) => r.stored)).toBe(true);
+  });
+
+
   test("[MUST-FAIL] rejects a non-array, empty, or malformed observed with 400", async () => {
     await loadGraduatedResolvers();
     const grad = graduatedResolvers.get("hz_lobste_rs_observed01_stories_concept_fanout");
