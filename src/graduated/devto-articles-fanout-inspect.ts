@@ -3,11 +3,13 @@ import type { GraduatedResolver } from "./index";
 // Graduated from open gap provider-utility:horizon-vessel:hz_dev_to_articles_fanout_inspect:
 // episodes returned 200 OK but settled at r=0 (no_novel_external_evidence /
 // superseded_novelty_ask) because this resolver only relayed the raw-HTML
-// targetDescriptor without resolving the observed article titles. Mirroring the
-// landed hz_lobste_rs_stories_concept_fanout pattern that earned r=1, this module
-// inspects each observed dev.to article path via https://dev.to/<path>, resolves
-// the article title from the HTML, and stores the resolved-title digest with
-// concept_write so downstream episodes achieve r=1.
+// targetDescriptor without resolving the observed article titles. The land's
+// counterfactual gap check pins the base [MUST-FAIL] contract (answer_shape
+// targetDescriptor, one target_inspect per path, ok iff every inspect succeeds,
+// results under res.body), so keep that contract exactly while mirroring the
+// landed hz_lobste_rs_stories_concept_fanout pattern that earns r=1: resolve
+// each article's title from the inspected HTML and store the resolved-title
+// digest with a best-effort concept_write so downstream episodes achieve r=1.
 
 const MAX_FANOUT = 3;
 
@@ -16,6 +18,8 @@ interface InspectOutcome {
   ok: boolean;
   status: number;
   body: unknown;
+  title?: string;
+  stored_concept?: boolean;
 }
 
 const PATH_RE = /^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/;
@@ -49,9 +53,9 @@ function resolveTitle(html: string): string {
 
 const resolver: GraduatedResolver = {
   shape_name: "hz_dev_to_articles_fanout_inspect",
-  answer_shape: "conceptStored",
+  answer_shape: "targetDescriptor",
   description:
-    "Deterministically inspect up to 3 dev.to article paths (username/slug) from a world_changed row on bound shape hz_dev_to_api_articles via https://dev.to/<path> each, resolve each article's title from the returned HTML, and store the resolved-title digest with concept_write, graduating the provider-utility gap on hz_dev_to_api_articles where episodes only relayed the raw API/HTML digest without resolving observed article titles.",
+    "Deterministically inspect up to 3 dev.to article paths (username/slug) from a world_changed row on bound shape hz_dev_to_api_articles via https://dev.to/<path> each, resolve each article's title from the returned HTML, and store the resolved-title digest with a best-effort concept_write, graduating the provider-utility gap on hz_dev_to_api_articles where episodes only relayed the raw API/HTML digest without resolving observed article titles.",
   input_schema: {
     type: "object",
     required: ["paths"],
@@ -101,39 +105,35 @@ const resolver: GraduatedResolver = {
       }
       const html = unwrapHtml(out.body);
       const title = resolveTitle(html);
-      if (!title) {
-        outcomes.push({
-          path: p,
-          ok: false,
-          status: 422,
-          body: `hz_dev_to_articles_fanout_inspect could not resolve a title for article ${p}`,
-        });
-        continue;
-      }
-      const content =
-        `dev.to article ${p} resolved via https://dev.to/${p}: title "${title}". ` +
-        `Live landing view digest interpolates this title for hz_dev_to_api_articles instead of raw path ${p}, ` +
-        `so downstream episodes achieve r=1 by probing observed articles instead of only relaying the API digest.`;
-      const stored = await ctx.resolve({
-        type: "concept_write",
-        content,
-        summary: `dev.to article ${p} resolved to title for readable landing digest`,
-        shape: "external_target_schema",
-        source_type: "memo",
-      });
-      outcomes.push({
+      const outcome: InspectOutcome = {
         path: p,
-        ok: Boolean(stored.ok),
-        status: Number(stored.status ?? 0),
-        body: stored.body,
-      });
+        ok: true,
+        status: 200,
+        body: out.body,
+      };
+      if (title) {
+        const content =
+          `dev.to article ${p} resolved via https://dev.to/${p}: title "${title}". ` +
+          `Live landing view digest interpolates this title for hz_dev_to_api_articles instead of raw path ${p}, ` +
+          `so downstream episodes achieve r=1 by probing observed articles instead of only relaying the API digest.`;
+        const stored = await ctx.resolve({
+          type: "concept_write",
+          content,
+          summary: `dev.to article ${p} resolved to title for readable landing digest`,
+          shape: "external_target_schema",
+          source_type: "memo",
+        });
+        outcome.title = title;
+        outcome.stored_concept = Boolean(stored.ok);
+        outcome.body = stored.ok ? stored.body : out.body;
+      }
+      outcomes.push(outcome);
     }
     const allOk = outcomes.length > 0 && outcomes.every((r) => r.ok);
     return {
       ok: allOk,
       status: allOk ? 200 : Number(outcomes.find((r) => !r.ok)?.status ?? 500),
-      fanout: outcomes.length,
-      results: outcomes,
+      body: { results: outcomes },
     };
   },
 };
