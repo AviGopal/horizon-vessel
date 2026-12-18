@@ -41,8 +41,11 @@ const resolver: GraduatedResolver = {
     }
     const pickId = (v: unknown): string => {
       if (typeof v === "string") return v;
-      if (v && typeof v === "object" && typeof (v as { short_id?: unknown }).short_id === "string") {
-        return (v as { short_id: string }).short_id;
+      if (typeof v === "number" && Number.isInteger(v)) return String(v);
+      if (v && typeof v === "object") {
+        const sid = (v as { short_id?: unknown }).short_id;
+        if (typeof sid === "string") return sid;
+        if (typeof sid === "number" && Number.isInteger(sid)) return String(sid);
       }
       return "";
     };
