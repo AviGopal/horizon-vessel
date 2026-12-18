@@ -1,5 +1,5 @@
 export const PORT = Number(process.env.PORT ?? 8280);
-export const HOST = process.env.HOST ?? "0.0.0.0";
+export const HOST = process.env.HOST ?? "127.0.0.1";
 export const VESSEL_ID = process.env.VESSEL_ID ?? "horizon-vessel";
 export const VESSEL_ENDPOINT = process.env.VESSEL_ENDPOINT ?? `http://127.0.0.1:${PORT}`;
 export const DISCOVERY_ENDPOINT = process.env.DISCOVERY_ENDPOINT ?? process.env.DISCOVERY_VESSEL_ENDPOINT ?? "http://127.0.0.1:8100";
