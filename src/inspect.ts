@@ -3,6 +3,50 @@ import { checkCliTarget, checkHttpOrTcpTarget, readTcpBanner, runSandboxedCli } 
 
 export type TargetKind = "http" | "cli" | "tcp";
 
+export function inferOutputSchema(sample: unknown, depth = 0): Record<string, unknown> {
+  if (sample === null) return { type: "null" };
+  if (typeof sample === "boolean") return { type: "boolean" };
+  if (typeof sample === "number") return Number.isInteger(sample) ? { type: "integer" } : { type: "number" };
+  if (typeof sample === "string") {
+    if (/^https?:\/\//i.test(sample)) return { type: "string", format: "uri" };
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(sample)) return { type: "string", format: "date-time" };
+    return { type: "string" };
+  }
+  if (Array.isArray(sample)) {
+    if (sample.length === 0 || depth >= 4) return { type: "array" };
+    const head = sample.slice(0, 5);
+    if (head.every((el) => typeof el === "object" && el !== null && !Array.isArray(el))) {
+      const objs = head as Array<Record<string, unknown>>;
+      const keySet = new Set<string>();
+      for (const o of objs) for (const k of Object.keys(o)) if (keySet.size < 24) keySet.add(k);
+      const keys = [...keySet].sort();
+      const required = keys.filter((k) => objs.every((o) => Object.hasOwn(o, k) && o[k] !== undefined));
+      const properties: Record<string, unknown> = {};
+      for (const k of keys) {
+        const firstVal = objs.find((o) => Object.hasOwn(o, k) && o[k] !== undefined)?.[k];
+        properties[k] = inferOutputSchema(firstVal, depth + 1);
+      }
+      return {
+        type: "array",
+        items: { type: "object", ...(required.length > 0 ? { required } : {}), properties },
+      };
+    }
+    const itemSchemas = head.map((el) => inferOutputSchema(el, depth + 1));
+    const types = new Set(itemSchemas.map((s) => String(s.type ?? "")));
+    if (types.size === 1) return { type: "array", items: itemSchemas[0] };
+    return { type: "array" };
+  }
+  if (typeof sample === "object") {
+    if (depth >= 4) return { type: "object" };
+    const o = sample as Record<string, unknown>;
+    const keys = Object.keys(o).sort().slice(0, 24);
+    const properties: Record<string, unknown> = {};
+    for (const k of keys) properties[k] = inferOutputSchema(o[k], depth + 1);
+    return { type: "object", ...(keys.length > 0 ? { required: keys } : {}), properties };
+  }
+  return {};
+}
+
 export function inferKind(target: string, explicit?: string): TargetKind {
   if (explicit === "http" || explicit === "cli" || explicit === "tcp") return explicit;
   if (target.startsWith("http://") || target.startsWith("https://")) return "http";
@@ -64,12 +108,19 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
     const args = Array.isArray(pointer.args) ? pointer.args.map(String) : ["--help"];
     const res = await runSandboxedCli(target, args);
     const hasStatusJson = res.stdout.includes("--status-json");
+    let cliOutSchema: Record<string, unknown> | undefined;
+    try {
+      const parsedCli = JSON.parse(res.stdout.trim());
+      const sch = inferOutputSchema(parsedCli);
+      if (JSON.stringify(sch).length <= 4096) cliOutSchema = sch;
+    } catch { /* non-JSON stdout */ }
     return {
       status: 200,
       body: {
         shape: "targetDescriptor", target, kind, ...names,
         discovered_read_arg: hasStatusJson ? "--status-json" : "--help",
-        response_format: hasStatusJson ? "json" : "text",
+        response_format: hasStatusJson || cliOutSchema !== undefined ? "json" : "text",
+        ...(cliOutSchema ? { output_schema: cliOutSchema } : {}),
         ok: res.ok, exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr,
       },
     };
@@ -99,10 +150,13 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
     for (const [k, v] of r.headers.entries()) headers[k] = v;
     const ct = r.headers.get("content-type") ?? "";
     let discoveredReadPath = "/";
+    let httpOutSchema: Record<string, unknown> | undefined;
     try {
-      const parsed = JSON.parse(text.trim()) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.read_path === "string" && parsed.read_path.startsWith("/")) {
-        discoveredReadPath = parsed.read_path;
+      const parsed = JSON.parse(text.trim()) as unknown;
+      const sch = inferOutputSchema(parsed);
+      if (JSON.stringify(sch).length <= 4096) httpOutSchema = sch;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof (parsed as Record<string, unknown>).read_path === "string" && String((parsed as Record<string, unknown>).read_path).startsWith("/")) {
+        discoveredReadPath = String((parsed as Record<string, unknown>).read_path);
       }
     } catch { /* non-JSON root body */ }
     const looksJson = ct.includes("json") || text.trim().startsWith("{") || text.trim().startsWith("[");
@@ -113,6 +167,7 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
         default_method: "GET",
         discovered_read_path: discoveredReadPath,
         response_format: looksJson ? "json" : "text",
+        ...(httpOutSchema ? { output_schema: httpOutSchema } : {}),
         http_status: r.status, content_type: ct, headers, body: text,
       },
     };

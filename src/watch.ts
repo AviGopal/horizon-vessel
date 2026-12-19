@@ -504,6 +504,16 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
       if (allOutcomes.some((o) =>
         o.role === "person" && o.r === 1 && o.seq > ask.seq && [o.input_refs ?? [], o.evidence_refs ?? []].flat().map(String).some((ref) => outputIds.has(ref)),
       )) return true;
+      if (describedRows.some((d) => {
+        if (d.seq <= minSeq || String(d.root ?? "") === "" || String(d.root) === ask.id) return false;
+        const cites = [d.uses ?? [], d.input_refs ?? []].flat().map(String).some((ref) => outputIds.has(ref));
+        if (!cites) return false;
+        const dRoot = String(d.root);
+        return allOutcomes.some((o) =>
+          (o.role === "person" || o.role === "detector") && o.r === 1 && o.abstain !== true
+          && (String(o.root ?? "") === dRoot || [o.input_refs ?? []].flat().map(String).includes(dRoot)),
+        );
+      })) return true;
       return false;
     };
     for (const ask of noveltyAsks) {

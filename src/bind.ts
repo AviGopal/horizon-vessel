@@ -1,5 +1,5 @@
 import { DISCOVERY_ENDPOINT, METABOB_API_KEY, VESSEL_ENDPOINT, VESSEL_ID } from "./config";
-import { candidateNamesFor } from "./inspect";
+import { candidateNamesFor, inferOutputSchema } from "./inspect";
 import { executeDriver, lastProbedSampleArgs, lastProbedSpec, TEMPLATE_PARAM_RE, type DriverSpec } from "./probe";
 import { graduatedResolvers } from "./graduated/index";
 
@@ -10,6 +10,7 @@ export interface BoundShape {
   target: string;
   driver_spec: DriverSpec;
   input_schema: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
   mutates: boolean;
   description: string;
   bind_selection_ref?: string;
@@ -109,7 +110,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     shape_bind: {
       type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false, "x-mutates": true,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
-      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: {
+      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, output_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: {
         type: "object", required: ["kind"], additionalProperties: false,
         properties: {
           kind: { enum: ["http", "cli", "tcp"] },
@@ -145,10 +146,12 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     target_watch: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
   };
   const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
+  const shape_outputs: Record<string, Record<string, unknown>> = {};
   for (const b of boundShapes.values()) {
     const cleanSchema = sanitizeSchemaForRegistration(b.input_schema) as Record<string, unknown>;
     shape_inputs[b.shape_name] = { ...cleanSchema, ...(b.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
     shape_answers[b.shape_name] = b.answer_shape;
+    if (b.output_schema) shape_outputs[b.shape_name] = sanitizeSchemaForRegistration(b.output_schema) as Record<string, unknown>;
     if (b.description) shape_descriptions[b.shape_name] = stripPlacementAddresses(b.description);
   }
   for (const g of graduatedResolvers.values()) {
@@ -161,6 +164,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
   return {
     vesselId: VESSEL_ID, vesselName: "horizon-vessel", version: "0.1.0", endpoint: VESSEL_ENDPOINT,
     protocol: "http", shapes: Object.keys(shape_inputs), shape_inputs, shape_answers, shape_descriptions, shape_consumes,
+    ...(Object.keys(shape_outputs).length > 0 ? { shape_outputs } : {}),
     resolve_endpoint: "/resolve", resolve_request_format: "pointer", resolve_timeout_ms: 15_000,
     auth_scheme: "ApiKey", systemVessel: true,
   };
@@ -204,6 +208,7 @@ export async function replayBoundShapes(): Promise<number> {
         target: raw.target,
         driver_spec: raw.driver_spec as DriverSpec,
         input_schema: (raw.input_schema && typeof raw.input_schema === "object" ? raw.input_schema : { type: "object", properties: {} }) as Record<string, unknown>,
+        ...(raw.output_schema && typeof raw.output_schema === "object" && !Array.isArray(raw.output_schema) ? { output_schema: raw.output_schema as Record<string, unknown> } : prev?.output_schema ? { output_schema: prev.output_schema } : {}),
         mutates: raw.mutates === true,
         description: typeof raw.description === "string" ? raw.description : "",
         ...(selRef ? { bind_selection_ref: selRef } : {}),
@@ -376,8 +381,16 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   const inputRefs = [...new Set([...(prev?.input_refs ?? []), ...rawInputRefs])];
   const originSelRef = prev?.origin_selection_ref ?? bindSelRef;
   const originInputRefs = prev?.origin_input_refs ?? (rawInputRefs.length > 0 ? rawInputRefs : undefined);
+  const rawOutSchema = pointer.output_schema && typeof pointer.output_schema === "object" && !Array.isArray(pointer.output_schema)
+    ? (pointer.output_schema as Record<string, unknown>)
+    : probe.body.sample_output !== undefined
+      ? inferOutputSchema(probe.body.sample_output)
+      : undefined;
+  const cleanOutSchema = rawOutSchema ? (sanitizeSchemaForRegistration(rawOutSchema) as Record<string, unknown>) : undefined;
+  const outputSchema = cleanOutSchema && JSON.stringify(cleanOutSchema).length <= 4096 ? cleanOutSchema : undefined;
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
+    ...(outputSchema ? { output_schema: outputSchema } : {}),
     mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? stripPlacementAddresses(pointer.description) : `Bound ${name} (-> ${ans})`,
     ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
@@ -391,7 +404,7 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   boundShapes.set(name, entry);
   if (!entry.mutates) observedTargets.add(target);
   const registered = await registerWithDiscovery();
-  return { status: 200, body: { shape: "boundShape", shape_name: name, answer_shape: ans, target, mutates: entry.mutates, registered } };
+  return { status: 200, body: { shape: "boundShape", shape_name: name, answer_shape: ans, target, mutates: entry.mutates, registered, ...(outputSchema ? { output_schema: outputSchema } : {}) } };
 }
 
 export async function executeBoundShape(name: string, pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {

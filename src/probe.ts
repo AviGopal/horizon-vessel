@@ -1,6 +1,6 @@
 import { EXEC_TIMEOUT_MS, OUTPUT_CAP } from "./config";
 import { checkCliTarget, checkHttpOrTcpTarget, readTcpBanner, runSandboxedCli } from "./ssrf";
-import { candidateNamesFor, inferKind, type TargetKind } from "./inspect";
+import { candidateNamesFor, inferKind, inferOutputSchema, type TargetKind } from "./inspect";
 
 export interface DriverSpec {
   kind: TargetKind;
@@ -83,9 +83,10 @@ export async function executeDriver(
       const res = await runSandboxedCli(target, argv, stdin);
       if (!res.ok) return { status: 422, body: { error: `cli exited ${res.exit_code}`, stderr: res.stderr, stdout: res.stdout } };
       const parsed = parseResponse(res.stdout, format);
+      const outSch = format === "json" || format === "lines" ? inferOutputSchema(parsed) : undefined;
       lastProbedSpec.set(target, normalizedSpec);
-    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
-      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, exit_code: res.exit_code, sample_output: parsed } };
+      if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, exit_code: res.exit_code, sample_output: parsed, ...(outSch && JSON.stringify(outSch).length <= 4096 ? { output_schema: outSch } : {}) } };
     }
 
     if (kind === "tcp") {
@@ -93,9 +94,10 @@ export async function executeDriver(
       const res = await readTcpBanner(target, send);
       if (!res.ok) return { status: 422, body: { error: res.error ?? "tcp probe failed" } };
       const parsed = parseResponse(res.banner, format);
+      const outSch = format === "json" || format === "lines" ? inferOutputSchema(parsed) : undefined;
       lastProbedSpec.set(target, normalizedSpec);
-    if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
-      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, sample_output: parsed } };
+      if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
+      return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, sample_output: parsed, ...(outSch && JSON.stringify(outSch).length <= 4096 ? { output_schema: outSch } : {}) } };
     }
 
     const interpolatedTarget = interpolate(target, args);
@@ -158,9 +160,10 @@ export async function executeDriver(
     }
     if (!r.ok) return { status: 422, body: { error: `http ${r.status}`, body: raw.slice(0, OUTPUT_CAP) } };
     const parsed = parseResponse(raw, format);
+    const outSch = format === "json" || format === "lines" ? inferOutputSchema(parsed) : undefined;
     lastProbedSpec.set(target, normalizedSpec);
     if (Object.keys(args).length > 0) lastProbedSampleArgs.set(target, { ...args });
-    return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, http_status: r.status, sample_output: capSampleOutput(parsed) } };
+    return { status: 200, body: { shape: "probeObservation", ok: true, target, kind, ...names, response_format: format, driver_spec: normalizedSpec, http_status: r.status, sample_output: capSampleOutput(parsed), ...(outSch && JSON.stringify(outSch).length <= 4096 ? { output_schema: outSch } : {}) } };
   } catch (err) {
     if (err instanceof FramingError) {
       return { status: 422, body: { error: err.message, class: "unsupported_response_framing", framing_sample: err.framingSample } };
