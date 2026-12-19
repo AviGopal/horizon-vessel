@@ -42,6 +42,7 @@ export async function runSandboxedCli(
   binPath: string,
   args: string[],
   stdin?: string,
+  timeoutMs: number = EXEC_TIMEOUT_MS,
 ): Promise<{ ok: boolean; exit_code: number; stdout: string; stderr: string }> {
   const blocked = checkCliTarget(binPath);
   if (blocked) return { ok: false, exit_code: 126, stdout: "", stderr: blocked };
@@ -69,21 +70,56 @@ export async function runSandboxedCli(
     proc.stdin.write(stdin);
     await proc.stdin.end();
   }
-  const timer = setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, EXEC_TIMEOUT_MS);
+  let outBuf = "";
+  let errBuf = "";
+  let timedOut = false;
+  const outReader = proc.stdout.getReader();
+  const errReader = proc.stderr.getReader();
+  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>, onChunk: (s: string) => void): Promise<void> => {
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) onChunk(dec.decode(value, { stream: true }));
+      }
+      const tail = dec.decode();
+      if (tail) onChunk(tail);
+    } catch { /* cancelled on timeout */ }
+  };
+  const drainOut = drain(outReader, (s) => { if (outBuf.length < OUTPUT_CAP) outBuf = (outBuf + s).slice(0, OUTPUT_CAP); });
+  const drainErr = drain(errReader, (s) => { if (errBuf.length < OUTPUT_CAP) errBuf = (errBuf + s).slice(0, OUTPUT_CAP); });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { proc.kill(9); } catch { /* ignore */ }
+      try { void outReader.cancel(); } catch { /* ignore */ }
+      try { void errReader.cancel(); } catch { /* ignore */ }
+      resolve({ timedOut: true });
+    }, timeoutMs);
+  });
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
+    const res = await Promise.race([
+      Promise.all([drainOut, drainErr, proc.exited]).then(([, , exitCode]) => ({ timedOut: false as const, exitCode })),
+      timeoutPromise,
     ]);
+    if (res.timedOut || timedOut) {
+      return {
+        ok: false,
+        exit_code: 124,
+        stdout: outBuf.slice(0, OUTPUT_CAP),
+        stderr: ((errBuf ? `${errBuf}\n` : "") + `CLI timed out after ${timeoutMs}ms`).slice(0, OUTPUT_CAP),
+      };
+    }
     return {
-      ok: exitCode === 0,
-      exit_code: exitCode,
-      stdout: stdout.slice(0, OUTPUT_CAP),
-      stderr: stderr.slice(0, OUTPUT_CAP),
+      ok: res.exitCode === 0,
+      exit_code: res.exitCode,
+      stdout: outBuf.slice(0, OUTPUT_CAP),
+      stderr: errBuf.slice(0, OUTPUT_CAP),
     };
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
