@@ -78,6 +78,25 @@ export function canonicalDigest(data: unknown): string {
 function previewValue(data: unknown): unknown {
   if (typeof data === "string") return data.slice(0, 600);
   if (Array.isArray(data)) {
+    if (data.length > 0 && data.every((x) => x !== null && typeof x === "object" && !Array.isArray(x))) {
+      // Array-of-object payloads (e.g. lobste.rs hottest stories) are projected to their
+      // readable scalar fields so the observed payload of world_changed carries titles, ids
+      // and scores directly instead of a truncated slice of raw JSON that downstream episodes
+      // cannot resolve without extra fanout.
+      const READABLE_KEYS = ["short_id", "id", "title", "headline", "slug", "url", "score", "comment_count", "submitter_user", "by"];
+      const projected = data.slice(0, 5).map((x) => {
+        const o = x as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const key of READABLE_KEYS) {
+          const v = o[key];
+          if (typeof v === "string" || typeof v === "number") out[key] = v;
+        }
+        return Object.keys(out).length > 0 ? out : x;
+      });
+      let n = projected.length;
+      while (n > 1 && JSON.stringify(projected.slice(0, n)).length > 1200) n--;
+      return projected.slice(0, n);
+    }
     let n = Math.min(data.length, 5);
     while (n > 1 && JSON.stringify(data.slice(0, n)).length > 1200) n--;
     if (n >= 0 && JSON.stringify(data.slice(0, n)).length <= 1200) return data.slice(0, n);
