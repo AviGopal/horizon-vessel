@@ -99,7 +99,26 @@ const resolver: GraduatedResolver = {
         target?: string;
         target_status?: number;
       } = { short_id: id, ok: Boolean(out.ok), status: Number(out.status ?? 0) };
-      const body = (out.body ?? {}) as Record<string, unknown>;
+      let rawBody: unknown = out.body;
+      for (let depth = 0; depth < 4; depth++) {
+        if (typeof rawBody === "string") {
+          try {
+            rawBody = JSON.parse(rawBody);
+          } catch {
+            break;
+          }
+        }
+        if (
+          rawBody &&
+          typeof rawBody === "object" &&
+          (rawBody as { shape?: unknown }).shape === "targetDescriptor"
+        ) {
+          rawBody = (rawBody as { body?: unknown }).body;
+          continue;
+        }
+        break;
+      }
+      const body = (rawBody ?? {}) as Record<string, unknown>;
       const title = typeof body.title === "string" ? body.title : "";
       if (title) {
         const stored = await ctx.resolve({
