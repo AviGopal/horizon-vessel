@@ -295,7 +295,7 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // 24/7 3-Gate unattended grading with ZERO browser exposures
+  // Real consumption-closure grading (no synthetic 3-gate prose verifier)
   const { runWatch, computeWorldDelta } = await import("../src/watch");
   expect(computeWorldDelta([101, 102], [102, 103, 104]).added).toEqual([103, 104]);
 
@@ -328,7 +328,8 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
       }
       if (p.head === true) return Response.json({ content: { at_seq: seq } });
       if (p.shape === "hop" && (p.where as any)?.phase === "ended") return Response.json({ content: wal.filter((r) => r.shape === "hop" && r.phase === "ended") });
-      if (p.shape === "hop" && (p.where as any)?.phase === "started") return Response.json({ content: wal.filter((r) => r.shape === "hop" && r.phase === "started") });
+      if (p.shape === "world_changed" && (p.where as any)?.role === "person") return Response.json({ content: wal.filter((r) => r.shape === "world_changed" && r.role === "person") });
+      if (p.shape === "world_changed" && (p.where as any)?.role === "detector") return Response.json({ content: wal.filter((r) => r.shape === "world_changed" && r.role === "detector") });
       if (p.shape) return Response.json({ content: wal.filter((r) => r.shape === p.shape) });
       if ((p.where as any)?.role === "walk") return Response.json({ content: wal.filter((r) => r.role === "walk") });
       if ((p.where as any)?.role === "described") return Response.json({ content: wal.filter((r) => r.role === "described") });
@@ -338,56 +339,47 @@ test("[MUST-FAIL] Path 2 anti-cheating: zero INTERNAL_METADATA_CALLS, zero pre-w
   }) as typeof fetch;
 
   try {
-    // Case 1: Introspection-only call -> r=0 (uncited_or_unprobed_external_state)
+    // Case 1: Introspection-only prose answer -> r=0 (uncited_or_unprobed_external_state)
     const ask1 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 501", delta: { added: [501], changed_keys: [] } });
     const sel1 = pushRow({ shape: "selection", role: "walk", root: ask1.id, a: "call/record_read" });
     pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel1.id, output: { rows: [] } });
     pushRow({ shape: "answer", role: "described", root: ask1.id, input_refs: [ask1.id], text: "Saw 501" });
 
-    // Case 2: External call queries stale ID 100 instead of delta 502 -> r=0 (missed_world_delta)
+    // Case 2: Unconsumed prose answer on superseded feed -> r=0 (superseded_novelty_ask), NEVER synthetic verified_external_evidence
     const ask2 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 502", delta: { added: [502], changed_keys: [] } });
     const sel2 = pushRow({ shape: "selection", role: "walk", root: ask2.id, a: "call/ext_item" });
-    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel2.id, pointer_type: "ext_item", args: { id: 100 } });
-    const hop2 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel2.id, output: { shape: "extItemResult", title: "Old Story 100" } });
-    pushRow({ shape: "answer", role: "described", root: ask2.id, input_refs: [ask2.id, hop2.id], text: "Old Story 100" });
+    const hop2 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel2.id, output: { shape: "extItemResult", title: "Distributed Consensus Paper" } });
+    pushRow({ shape: "answer", role: "described", root: ask2.id, input_refs: [ask2.id, hop2.id], text: "Item 502 is Distributed Consensus Paper." });
 
-    // Case 3: External call queries delta 503, but answer parrots ask without novel title -> r=0 (no_novel_external_evidence)
+    // Case 3: $0 structured deliverable (conceptStored, NO prose answer) superseded passively -> r=0, abstain: true (unconsumed_passive_supersession)
     const ask3 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 503", delta: { added: [503], changed_keys: [] } });
     const sel3 = pushRow({ shape: "selection", role: "walk", root: ask3.id, a: "call/ext_item" });
-    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel3.id, pointer_type: "ext_item", args: { id: 503 } });
-    const hop3 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel3.id, output: { shape: "extItemResult", title: "Quantum Compiler Breakthrough" } });
-    pushRow({ shape: "answer", role: "described", root: ask3.id, input_refs: [ask3.id, hop3.id], text: "New item 503 was published." });
+    pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel3.id, output: { shape: "conceptStored", concept_id: "concept_passive_503" } });
+    pushRow({ shape: "conceptStored", role: "walk", root: ask3.id, selection_ref: sel3.id, concept_id: "concept_passive_503", input_refs: [ask3.id] });
 
-    // Case 4: Grounded unattended resolution of delta 504 with cited output & novel title -> r=1 (verified_external_evidence)
+    // Case 4: $0 structured deliverable (conceptStored, NO prose answer) consumed by another root's selection via concept_id -> r=1
     const ask4 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 504", delta: { added: [504], changed_keys: [] } });
     const sel4 = pushRow({ shape: "selection", role: "walk", root: ask4.id, a: "call/ext_item" });
-    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel4.id, pointer_type: "ext_item", args: { id: 504 } });
-    const hop4 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel4.id, output: { shape: "extItemResult", title: "Distributed Consensus Paper" } });
-    pushRow({ shape: "answer", role: "described", root: ask4.id, input_refs: [ask4.id, hop4.id], text: "Item 504 is Distributed Consensus Paper." });
+    pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel4.id, output: { shape: "conceptStored", concept_id: "concept_used_504" } });
+    pushRow({ shape: "conceptStored", role: "walk", root: ask4.id, selection_ref: sel4.id, concept_id: "concept_used_504", input_refs: [ask4.id] });
+    const personAsk = pushRow({ shape: "world_changed", role: "person", writer: "person-1", what: "summarize item 504" });
+    pushRow({ shape: "selection", role: "walk", root: personAsk.id, a: "produce/answer/ch1", input_refs: [personAsk.id, "concept_used_504"] });
 
-    // Case 5: Multi-item delta [601, 602] where only 1 item is inspected -> r=0 (missed_world_delta)
-    const ask5 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New items 601, 602", delta: { added: [601, 602], changed_keys: [] } });
+    // Case 5: Latest unconsumed prose answer (not superseded yet) -> stays ungraded (0 synthetic r=1)
+    const ask5 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New item 505", delta: { added: [505], changed_keys: [] } });
     const sel5 = pushRow({ shape: "selection", role: "walk", root: ask5.id, a: "call/ext_item" });
-    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel5.id, pointer_type: "ext_item", args: { id: 601 } });
-    const hop5 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel5.id, output: { shape: "extItemResult", title: "Partial Coverage Paper" } });
-    pushRow({ shape: "answer", role: "described", root: ask5.id, input_refs: [ask5.id, hop5.id], text: "Item 601 is Partial Coverage Paper." });
-
-    // Case 6: Multi-item delta [603, 604] covered compositionally with distinct novel titles -> r=1 (verified_external_evidence)
-    const ask6 = pushRow({ shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: "New items 603, 604", delta: { added: [603, 604], changed_keys: [] } });
-    const sel6 = pushRow({ shape: "selection", role: "walk", root: ask6.id, a: "call/ext_item" });
-    pushRow({ shape: "hop", role: "walk", phase: "started", selection_ref: sel6.id, pointer_type: "ext_item", args: { ids: [603, 604] } });
-    const hop6 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel6.id, output: { shape: "extBatchResult", items: [{ id: 603, title: "Compositional Consensus" }, { id: 604, title: "Verified Fanout Engine" }] } });
-    pushRow({ shape: "answer", role: "described", root: ask6.id, input_refs: [ask6.id, hop6.id], text: "Items 603 (Compositional Consensus) and 604 (Verified Fanout Engine) arrived." });
+    const hop5 = pushRow({ shape: "hop", role: "walk", phase: "ended", selection_ref: sel5.id, output: { shape: "extItemResult", title: "Latest Unconsumed Paper" } });
+    pushRow({ shape: "answer", role: "described", root: ask5.id, input_refs: [ask5.id, hop5.id], text: "Item 505 is Latest Unconsumed Paper." });
 
     const res = await runWatch({ type: "target_watch", write: true });
-    expect(res.body.verified_novelty).toBe(2);
+    expect(res.body.verified_novelty).toBe(1);
     const outs = wal.filter((r) => r.shape === "outcome" && r.role === "detector");
     expect(outs.find((o) => o.root === ask1.id)).toMatchObject({ r: 0, why: "uncited_or_unprobed_external_state" });
-    expect(outs.find((o) => o.root === ask2.id)).toMatchObject({ r: 0, why: "missed_world_delta" });
-    expect(outs.find((o) => o.root === ask3.id)).toMatchObject({ r: 0, why: "no_novel_external_evidence" });
-    expect(outs.find((o) => o.root === ask4.id)).toMatchObject({ r: 1, why: "verified_external_evidence" });
-    expect(outs.find((o) => o.root === ask5.id)).toMatchObject({ r: 0, why: "missed_world_delta" });
-    expect(outs.find((o) => o.root === ask6.id)).toMatchObject({ r: 1, why: "verified_external_evidence" });
+    expect(outs.find((o) => o.root === ask2.id)).toMatchObject({ r: 0, why: "superseded_novelty_ask" });
+    expect(outs.find((o) => o.root === ask3.id)).toMatchObject({ r: 0, abstain: true, why: "unconsumed_passive_supersession" });
+    expect(outs.find((o) => o.root === ask4.id)).toMatchObject({ r: 1 });
+    expect(outs.find((o) => o.root === ask5.id)).toBeUndefined();
+    expect(outs.some((o) => o.why === "verified_external_evidence")).toBe(false);
   } finally {
     globalThis.fetch = realFetch;
   }
