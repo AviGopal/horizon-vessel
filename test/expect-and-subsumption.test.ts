@@ -202,29 +202,28 @@ describe("horizon-vessel concrete bound subsumption and domain-blind target_expe
     const w1 = await runWatch({ write: true });
     expect(w1.body.verified_expectations).toBe(2);
 
-    const vTrue = wal.find((r) => r.shape === "probeVerdict" && r.expectation_ref === "pe-true");
-    const vFalse = wal.find((r) => r.shape === "probeVerdict" && r.expectation_ref === "pe-false");
+    const vTrue = wal.find((r) => r.shape === "outcome" && r.expectation_ref === "pe-true");
+    const vFalse = wal.find((r) => r.shape === "outcome" && r.expectation_ref === "pe-false");
     expect(vTrue?.r).toBe(1);
     expect(vTrue?.input_refs).toEqual(["pe-true"]);
     expect(vFalse?.r).toBe(0);
     expect(vFalse?.input_refs).toEqual(["pe-false"]);
 
-    // 3. Degenerate baseline p0 >= 0.95 after 4 identical always-true trials -> 5th emits abstain: true with NO r field
+    // 3. Degenerate baseline p0 >= 0.95 after 4 identical always-true trials -> 5th emits outcome with abstain: true
     for (let k = 1; k <= 5; k++) {
       const id = `pe-triv-${k}`;
       wal.push({
         id, seq: seq++, shape: "probeExpectation", role: "walk", writer: "walk-vessel", selection_ref: "sel-1", root: personAskId,
         target: `http://127.0.0.1:${apiSrv.port}/item/${10 + k}`,
         driver_spec: { kind: "http", method: "GET", response_format: "json", mutates: false },
-        path: "id", op: "type", expected: "number", due_at_ms: Date.now() - 10,
+        path: "id", op: "type", expected: "number", at: Date.now() - 10,
       });
     }
     await runWatch({ write: true });
-    const v4 = wal.find((r) => r.shape === "probeVerdict" && r.expectation_ref === "pe-triv-4");
-    const v5 = wal.find((r) => r.shape === "probeVerdict" && r.expectation_ref === "pe-triv-5");
+    const v4 = wal.find((r) => r.shape === "outcome" && r.expectation_ref === "pe-triv-4");
+    const v5 = wal.find((r) => r.shape === "outcome" && r.expectation_ref === "pe-triv-5");
     expect(v4?.r).toBe(1);
     expect(v5?.abstain).toBe(true);
     expect(v5?.why).toBe("degenerate_baseline_p0");
-    expect("r" in (v5 ?? {})).toBe(false);
   });
 });

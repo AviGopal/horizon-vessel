@@ -135,6 +135,7 @@ export function expectTarget(
   }
 
   const baselineDigest = boundName ? cachedDigestsByBound.get(boundName) : undefined;
+  const dueAt = Date.now() + afterMs;
   return {
     status: 200,
     body: {
@@ -148,7 +149,8 @@ export function expectTarget(
       op,
       ...(pointer.expected !== undefined ? { expected: pointer.expected } : {}),
       after_ms: afterMs,
-      due_at_ms: Date.now() + afterMs,
+      at: dueAt,
+      due_at_ms: dueAt,
       ...(cachedData !== undefined ? { baseline_value: baselineVal ?? null } : {}),
       ...(baselineDigest ? { baseline_digest: baselineDigest } : {}),
     },
@@ -181,25 +183,23 @@ export async function evaluateDueExpectations(opts: {
 
   for (const v of verdicts) {
     const ref = typeof v.expectation_ref === "string" ? v.expectation_ref : "";
+    if (!ref && v.shape === "outcome") continue;
     if (ref) settledIds.add(ref);
-    for (const id of [v.input_refs ?? []].flat().map(String)) if (id) settledIds.add(id);
+    for (const id of [v.input_refs ?? []].flat().map(String)) if (id && expById.has(id)) settledIds.add(id);
     if (typeof v.matched !== "boolean") continue;
     const exp = ref ? expById.get(ref) : undefined;
     if (!exp) continue;
     const path = String(exp.path ?? "");
     const op = String(exp.op ?? "");
-    const predKey = `${op}:${path}`;
-    bump(statsByPred, predKey, v.matched);
+    bump(statsByPred, `${op}:${path}`, v.matched);
     const b = typeof exp.bound_shape === "string" ? boundShapes.get(exp.bound_shape) : undefined;
     const target = b?.target ?? (typeof exp.target === "string" ? exp.target : "");
     const spec = (b?.driver_spec ?? exp.driver_spec) as DriverSpec | undefined;
-    if (target && spec) {
-      bump(statsByEpPath, `${effectiveEndpointKey(target, spec)}:${path}:${op}`, v.matched);
-    }
+    if (target && spec) bump(statsByEpPath, `${effectiveEndpointKey(target, spec)}:${path}:${op}`, v.matched);
   }
 
   const due = expectations
-    .filter((e) => e.role === "walk" && typeof e.selection_ref === "string" && !settledIds.has(e.id) && Number(e.due_at_ms ?? 0) <= now)
+    .filter((e) => e.role === "walk" && typeof e.selection_ref === "string" && !settledIds.has(e.id) && Number(e.at ?? e.due_at_ms ?? 0) <= now)
     .sort((a, b) => a.seq - b.seq)
     .slice(0, 8);
 
@@ -228,11 +228,11 @@ export async function evaluateDueExpectations(opts: {
     const st2 = statsByEpPath.get(epPathKey) ?? { wins: 0, total: 0 };
     const p1 = st1.total >= 4 ? st1.wins / st1.total : 0;
     const p2 = st2.total >= 4 ? st2.wins / st2.total : 0;
-    const degenerate = p1 >= 0.95 || p2 >= 0.95;
 
-    if (degenerate) {
+    if (p1 >= 0.95 || p2 >= 0.95) {
       const wrote = await writeWalRow({
-        shape: "probeVerdict",
+        shape: "outcome",
+        r: 0,
         abstain: true,
         why: "degenerate_baseline_p0",
         expectation_ref: exp.id,
@@ -247,12 +247,13 @@ export async function evaluateDueExpectations(opts: {
       const isDetAsk = rootId !== "" && noveltyAskIds.has(rootId);
       const inputRefs = isDetAsk && matched ? [exp.id, rootId] : [exp.id];
       const wrote = await writeWalRow({
-        shape: "probeVerdict",
+        shape: "outcome",
         r: matched ? 1 : 0,
         expectation_ref: exp.id,
         matched,
         actual_preview: previewScalar(actual),
         baseline_p0: Number(((st1.wins + 1) / (st1.total + 2)).toFixed(4)),
+        ...(isDetAsk && matched ? { root: rootId } : {}),
         input_refs: inputRefs,
       }, "detector");
       if (wrote) {

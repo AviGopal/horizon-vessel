@@ -80,6 +80,25 @@ export function sanitizeSchemaForRegistration(value: unknown): unknown {
   return value;
 }
 
+const DRIVER_SPEC_SCHEMA = {
+  type: "object",
+  required: ["kind"],
+  additionalProperties: false,
+  properties: {
+    kind: { enum: ["http", "cli", "tcp"] },
+    method: { type: "string" },
+    path_template: { type: "string" },
+    path: { type: "string" },
+    argv_template: { type: "array", items: { type: "string" } },
+    args: { type: "array", items: { type: "string" } },
+    headers: { type: "object" },
+    send_template: { type: "string" },
+    body_template: { type: "string" },
+    response_format: { enum: ["json", "text", "lines"] },
+    mutates: { type: "boolean" },
+  },
+};
+
 export function buildRegistrationPayload(): Record<string, unknown> {
   const shape_inputs: Record<string, unknown> = {
     target_inspect: {
@@ -90,42 +109,12 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     target_probe: {
       type: "object", required: ["target", "driver_spec"], additionalProperties: false, "x-pure-read": true,
       description: "Empirically probe a candidate driver_spec against an external target read-only.",
-      properties: { target: { type: "string", minLength: 1 }, sample_args: { type: "object" }, driver_spec: {
-        type: "object", required: ["kind"], additionalProperties: false,
-        properties: {
-          kind: { enum: ["http", "cli", "tcp"] },
-          method: { type: "string" },
-          path_template: { type: "string" },
-          path: { type: "string" },
-          argv_template: { type: "array", items: { type: "string" } },
-          args: { type: "array", items: { type: "string" } },
-          headers: { type: "object" },
-          send_template: { type: "string" },
-          body_template: { type: "string" },
-          response_format: { enum: ["json", "text", "lines"] },
-          mutates: { type: "boolean" },
-        },
-      } },
+      properties: { target: { type: "string", minLength: 1 }, sample_args: { type: "object" }, driver_spec: DRIVER_SPEC_SCHEMA },
     },
     shape_bind: {
       type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false, "x-mutates": true,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
-      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, output_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: {
-        type: "object", required: ["kind"], additionalProperties: false,
-        properties: {
-          kind: { enum: ["http", "cli", "tcp"] },
-          method: { type: "string" },
-          path_template: { type: "string" },
-          path: { type: "string" },
-          argv_template: { type: "array", items: { type: "string" } },
-          args: { type: "array", items: { type: "string" } },
-          headers: { type: "object" },
-          send_template: { type: "string" },
-          body_template: { type: "string" },
-          response_format: { enum: ["json", "text", "lines"] },
-          mutates: { type: "boolean" },
-        },
-      } },
+      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, output_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: DRIVER_SPEC_SCHEMA },
     },
     target_watch: {
       type: "object",
@@ -139,27 +128,11 @@ export function buildRegistrationPayload(): Record<string, unknown> {
       type: "object",
       required: ["path", "op"],
       additionalProperties: false,
-      "x-mutates": true,
       description: "Pre-commit a falsifiable out-of-sample expectation on a future or unprobed read-only target response field for detector verification.",
       properties: {
         target: { type: "string", minLength: 1 },
         bound_shape: { type: "string", minLength: 3 },
-        driver_spec: {
-          type: "object", required: ["kind"], additionalProperties: false,
-          properties: {
-            kind: { enum: ["http", "cli", "tcp"] },
-            method: { type: "string" },
-            path_template: { type: "string" },
-            path: { type: "string" },
-            argv_template: { type: "array", items: { type: "string" } },
-            args: { type: "array", items: { type: "string" } },
-            headers: { type: "object" },
-            send_template: { type: "string" },
-            body_template: { type: "string" },
-            response_format: { enum: ["json", "text", "lines"] },
-            mutates: { type: "boolean" },
-          },
-        },
+        driver_spec: DRIVER_SPEC_SCHEMA,
         args: { type: "object" },
         path: { type: "string", minLength: 1 },
         op: { enum: ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "type", "changed"] },
@@ -178,7 +151,9 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     target_watch: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
     target_expect: "Pre-commit a falsifiable out-of-sample expectation on a future or unprobed read-only target response field for detector verification.",
   };
-  const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
+  const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {
+    target_inspect: [{ shape: "gap", binds: { target: "target", kind: "kind" } }],
+  };
   const shape_outputs: Record<string, Record<string, unknown>> = {};
   const allBounds = [...boundShapes.values()];
   for (const b of allBounds) {
