@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { HORIZON_BIN_DIR, HORIZON_PROC_NET_TCP, VESSEL_ID } from "./config";
-import { boundShapes, effectiveEndpointKey, observedTargets, resolveDiscovery, writeWalRow, type BoundShape } from "./bind";
+import { boundShapes, isSubsumedConcreteBound, observedTargets, resolveDiscovery, writeWalRow, type BoundShape } from "./bind";
 import { executeDriver, TEMPLATE_PARAM_RE } from "./probe";
+import { evaluateDueExpectations } from "./expect";
 import { verifyServedCapabilities } from "./capabilities";
 import { graduatedResolvers } from "./graduated/index";
 
@@ -223,7 +224,7 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   const head = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0);
   const after_seq = Math.max(0, Number.isFinite(head) ? head - 2000 : 0);
 
-  const [gRes, hRes, wcPersonRes, sRes, fRes, obsRes, wcRes, ansRes, outRes, expRes, uiRes, descRes, walkRes, descMetaRes] = await Promise.all([
+  const [gRes, hRes, wcPersonRes, sRes, fRes, obsRes, wcRes, ansRes, outRes, expRes, uiRes, descRes, walkRes, descMetaRes, peRes, pvRes] = await Promise.all([
     resolveDiscovery({ type: "record_read", shape: "gap", stored: true }),
     resolveDiscovery({ type: "record_read", shape: "hop", where: { phase: "ended" }, after_seq }),
     resolveDiscovery({ type: "record_read", shape: "world_changed", where: { role: "person" }, after_seq }),
@@ -238,6 +239,8 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
     resolveDiscovery({ type: "record_read", where: { role: "described" }, after_seq }),
     resolveDiscovery({ type: "record_read", where: { role: "walk" }, after_seq }),
     resolveDiscovery({ type: "shapeDescriptions" }),
+    resolveDiscovery({ type: "record_read", shape: "probeExpectation" }),
+    resolveDiscovery({ type: "record_read", shape: "probeVerdict" }),
   ]);
   for (const o of unwrapRows(obsRes.body)) {
     const sh = typeof o.bound_shape === "string" ? o.bound_shape : "";
@@ -379,18 +382,8 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   }
   const isBoundUnderNovelty = (b: BoundShape): boolean =>
     Boolean((b.bound_root_id && noveltyAskIds.has(b.bound_root_id)) || (b.origin_input_refs ?? []).some((id) => noveltyAskIds.has(id)));
-  const paramEndpointPatterns: RegExp[] = [];
-  for (const p of readBounds) {
-    if (!hasRequiredTemplateParams(p)) continue;
-    const ek = effectiveEndpointKey(p.target, p.driver_spec);
-    if (!ek.includes("{}")) continue;
-    const reStr = "^" + ek.split("{}").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/?#:]+") + "$";
-    paramEndpointPatterns.push(new RegExp(reStr));
-  }
-  const isConcreteInstanceOfParamBound = (b: BoundShape): boolean =>
-    paramEndpointPatterns.some((re) => re.test(effectiveEndpointKey(b.target, b.driver_spec)));
   const pollableBounds = readBounds.filter(
-    (b) => !hasRequiredTemplateParams(b) && !isBoundUnderNovelty(b) && !isConcreteInstanceOfParamBound(b),
+    (b) => !hasRequiredTemplateParams(b) && !isBoundUnderNovelty(b) && !isSubsumedConcreteBound(b, readBounds),
   );
   for (const b of pollableBounds) {
     const live = await executeDriver(b.target, b.driver_spec, Object.create(null), false);
@@ -469,7 +462,15 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
   }
 
   let verifiedNovelty = 0;
+  let verifiedExpectations = 0;
   if (doWrite) {
+    verifiedExpectations = await evaluateDueExpectations({
+      expectations: unwrapRows(peRes.body),
+      verdicts: unwrapRows(pvRes.body),
+      rawSelsById,
+      noveltyAskIds,
+      gradedRefs,
+    });
     const descBody = (descMetaRes.body as { content?: Record<string, unknown> } | null)?.content ?? (descMetaRes.body as Record<string, unknown> | null) ?? {};
     const shapeInputsMap = (typeof descBody.shape_inputs === "object" && descBody.shape_inputs !== null ? descBody.shape_inputs : {}) as Record<string, Record<string, unknown>>;
     const shapeAnswersMap = (typeof descBody.shape_answers === "object" && descBody.shape_answers !== null ? descBody.shape_answers : {}) as Record<string, string>;
@@ -593,6 +594,6 @@ export async function runWatch(pointer: Record<string, unknown>): Promise<{ stat
 
   return {
     status: 200,
-    body: { shape: "watchState", ok: true, ambient_count: ambient.length, bound_count: boundShapes.size, polled, opened, closed, novelty, verified_novelty: verifiedNovelty },
+    body: { shape: "watchState", ok: true, ambient_count: ambient.length, bound_count: boundShapes.size, polled, opened, closed, novelty, verified_novelty: verifiedNovelty, verified_expectations: verifiedExpectations },
   };
 }

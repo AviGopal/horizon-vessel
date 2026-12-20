@@ -21,7 +21,7 @@ export interface BoundShape {
 }
 
 const RESERVED = new Set([
-  "target_inspect", "target_probe", "shape_bind", "target_watch",
+  "target_inspect", "target_probe", "shape_bind", "target_watch", "target_expect", "probeExpectation", "probeVerdict",
   "record_read", "record_write", "world_changed", "gap", "outcome", "answer", "request", "due",
   "selection", "hop", "failure", "activity_template", "shape_schema", "requires", "rhythm", "credits",
 ]);
@@ -135,19 +135,54 @@ export function buildRegistrationPayload(): Record<string, unknown> {
       description: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
       properties: { write: { type: "boolean" } },
     },
+    target_expect: {
+      type: "object",
+      required: ["path", "op"],
+      additionalProperties: false,
+      "x-mutates": true,
+      description: "Pre-commit a falsifiable out-of-sample expectation on a future or unprobed read-only target response field for detector verification.",
+      properties: {
+        target: { type: "string", minLength: 1 },
+        bound_shape: { type: "string", minLength: 3 },
+        driver_spec: {
+          type: "object", required: ["kind"], additionalProperties: false,
+          properties: {
+            kind: { enum: ["http", "cli", "tcp"] },
+            method: { type: "string" },
+            path_template: { type: "string" },
+            path: { type: "string" },
+            argv_template: { type: "array", items: { type: "string" } },
+            args: { type: "array", items: { type: "string" } },
+            headers: { type: "object" },
+            send_template: { type: "string" },
+            body_template: { type: "string" },
+            response_format: { enum: ["json", "text", "lines"] },
+            mutates: { type: "boolean" },
+          },
+        },
+        args: { type: "object" },
+        path: { type: "string", minLength: 1 },
+        op: { enum: ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "type", "changed"] },
+        expected: { type: ["string", "number", "boolean", "null"] },
+        after_ms: { type: "integer", minimum: 0, maximum: 86400000 },
+      },
+    },
   };
   const shape_answers: Record<string, string> = {
-    target_inspect: "targetDescriptor", target_probe: "probeObservation", shape_bind: "boundShape", target_watch: "watchState",
+    target_inspect: "targetDescriptor", target_probe: "probeObservation", shape_bind: "boundShape", target_watch: "watchState", target_expect: "probeExpectation",
   };
   const shape_descriptions: Record<string, string> = {
     target_inspect: "Inspect an external HTTP URL, TCP endpoint, or CLI binary read-only.",
     target_probe: "Empirically probe a candidate driver_spec against an external target read-only.",
     shape_bind: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL.",
     target_watch: "Scan ambient surroundings for unmodeled targets and poll bound read shapes for world drift.",
+    target_expect: "Pre-commit a falsifiable out-of-sample expectation on a future or unprobed read-only target response field for detector verification.",
   };
   const shape_consumes: Record<string, Array<{ shape: string; binds: Record<string, string> }>> = {};
   const shape_outputs: Record<string, Record<string, unknown>> = {};
-  for (const b of boundShapes.values()) {
+  const allBounds = [...boundShapes.values()];
+  for (const b of allBounds) {
+    if (isSubsumedConcreteBound(b, allBounds)) continue;
     const cleanSchema = sanitizeSchemaForRegistration(b.input_schema) as Record<string, unknown>;
     shape_inputs[b.shape_name] = { ...cleanSchema, ...(b.mutates ? { "x-mutates": true } : { "x-pure-read": true }) };
     shape_answers[b.shape_name] = b.answer_shape;
@@ -253,7 +288,7 @@ export async function replayBoundShapes(): Promise<number> {
   return boundShapes.size;
 }
 
-function templateParamsOfSpec(spec: DriverSpec, target = ""): Set<string> {
+export function templateParamsOfSpec(spec: DriverSpec, target = ""): Set<string> {
   const templates = [
     target,
     spec.path_template,
@@ -329,6 +364,20 @@ export function effectiveEndpointKey(target: string, spec: DriverSpec): string {
     }
   }
   return `http:${method}:${full}:${spec.mutates === true}`;
+}
+
+export function isSubsumedConcreteBound(b: BoundShape, allBounds: Iterable<BoundShape>): boolean {
+  if (b.mutates || templateParamsOfSpec(b.driver_spec, b.target).size > 0) return false;
+  const bKey = effectiveEndpointKey(b.target, b.driver_spec);
+  for (const p of allBounds) {
+    if (p.mutates || p.shape_name === b.shape_name) continue;
+    if (templateParamsOfSpec(p.driver_spec, p.target).size === 0) continue;
+    const ek = effectiveEndpointKey(p.target, p.driver_spec);
+    if (!ek.includes("{}")) continue;
+    const reStr = "^" + ek.split("{}").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/?#:]+") + "$";
+    if (new RegExp(reStr).test(bKey)) return true;
+  }
+  return false;
 }
 
 export async function bindShape(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {

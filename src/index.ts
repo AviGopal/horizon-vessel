@@ -4,7 +4,8 @@ import { inspectTarget } from "./inspect";
 import { probeTarget } from "./probe";
 import { bindShape, boundShapes, executeBoundShape, observedTargets, registerWithDiscovery, replayBoundShapes, resolveDiscovery } from "./bind";
 import { graduatedResolvers, loadGraduatedResolvers } from "./graduated/index";
-import { runWatch } from "./watch";
+import { lastObservedData, lastObservedDigests, runWatch } from "./watch";
+import { expectTarget } from "./expect";
 import { verifyServedCapabilities } from "./capabilities";
 
 export const app = new Hono();
@@ -53,6 +54,10 @@ app.post("/resolve", async (c) => {
   }
   if (shape === "target_watch") {
     const out = await runWatch(pointer);
+    return c.json(out.body, out.status as 200);
+  }
+  if (shape === "target_expect") {
+    const out = expectTarget(pointer, lastObservedData, lastObservedDigests);
     return c.json(out.body, out.status as 200);
   }
   if (graduatedResolvers.has(shape)) {
