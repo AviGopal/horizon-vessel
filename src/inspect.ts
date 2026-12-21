@@ -1,4 +1,4 @@
-import { EXEC_TIMEOUT_MS, OUTPUT_CAP } from "./config";
+import { OUTPUT_CAP } from "./config";
 import { checkCliTarget, checkHttpOrTcpTarget, readTcpBanner, runSandboxedCli } from "./ssrf";
 
 export type TargetKind = "http" | "cli" | "tcp";
@@ -96,6 +96,9 @@ export function candidateNamesFor(target: string, pathHint?: string): { candidat
   return { candidate_shape_name: `hz_${s}`, candidate_answer_shape: `hz_${s}Out` };
 }
 
+const INSPECT_INITIAL_TIMEOUT_MS = 4500;
+const INSPECT_RETRY_TIMEOUT_MS = 9000;
+
 export async function inspectTarget(pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
   const target = typeof pointer.target === "string" ? pointer.target.trim() : "";
   if (!target) return { status: 400, body: { error: "target is required" } };
@@ -146,10 +149,10 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
   try {
     let r: Awaited<ReturnType<typeof fetch>>;
     try {
-      r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
+      r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(INSPECT_INITIAL_TIMEOUT_MS) });
     } catch (fetchErr) {
       if (fetchErr instanceof Error && (fetchErr.name === "TimeoutError" || fetchErr.name === "AbortError")) {
-        r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(EXEC_TIMEOUT_MS * 2) });
+        r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(INSPECT_RETRY_TIMEOUT_MS) });
       } else {
         throw fetchErr;
       }
