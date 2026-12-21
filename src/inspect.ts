@@ -144,7 +144,16 @@ export async function inspectTarget(pointer: Record<string, unknown>): Promise<{
   const path = typeof pointer.path === "string" ? pointer.path : "";
   const url = path ? new URL(path, target).href : target;
   try {
-    const r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
+    let r: Awaited<ReturnType<typeof fetch>>;
+    try {
+      r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(EXEC_TIMEOUT_MS) });
+    } catch (fetchErr) {
+      if (fetchErr instanceof Error && (fetchErr.name === "TimeoutError" || fetchErr.name === "AbortError")) {
+        r = await fetch(url, { method: "GET", signal: AbortSignal.timeout(EXEC_TIMEOUT_MS * 2) });
+      } else {
+        throw fetchErr;
+      }
+    }
     const text = (await r.text()).slice(0, OUTPUT_CAP);
     const headers: Record<string, string> = Object.create(null);
     for (const [k, v] of r.headers.entries()) headers[k] = v;
