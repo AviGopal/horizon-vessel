@@ -18,6 +18,7 @@ export interface BoundShape {
   origin_selection_ref?: string;
   origin_input_refs?: string[];
   bound_root_id?: string;
+  consumes?: Array<{ shape: string; binds: Record<string, string> }>;
 }
 
 const RESERVED = new Set([
@@ -114,7 +115,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     shape_bind: {
       type: "object", required: ["shape_name", "answer_shape", "target"], additionalProperties: false, "x-mutates": true,
       description: "Bind a verified external target operation onto discovery-vessel and persist boundShape to WAL (driver_spec optional if target was already probed).",
-      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, output_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: DRIVER_SPEC_SCHEMA },
+      properties: { shape_name: { type: "string", minLength: 3 }, answer_shape: { type: "string", minLength: 3 }, target: { type: "string", minLength: 1 }, input_schema: { type: "object" }, output_schema: { type: "object" }, sample_args: { type: "object" }, driver_spec: DRIVER_SPEC_SCHEMA, consumes: { type: "array", items: { type: "object", required: ["shape", "binds"], additionalProperties: false, properties: { shape: { type: "string", minLength: 1 }, binds: { type: "object", minProperties: 1, additionalProperties: { type: "string" } } } } } },
     },
     target_watch: {
       type: "object",
@@ -163,6 +164,7 @@ export function buildRegistrationPayload(): Record<string, unknown> {
     shape_answers[b.shape_name] = b.answer_shape;
     if (b.output_schema) shape_outputs[b.shape_name] = sanitizeSchemaForRegistration(b.output_schema) as Record<string, unknown>;
     if (b.description) shape_descriptions[b.shape_name] = stripPlacementAddresses(b.description);
+    if (Array.isArray(b.consumes) && b.consumes.length > 0) shape_consumes[b.shape_name] = b.consumes;
   }
   for (const g of graduatedResolvers.values()) {
     const cleanSchema = sanitizeSchemaForRegistration(g.input_schema) as Record<string, unknown>;
@@ -221,6 +223,7 @@ export async function replayBoundShapes(): Promise<number> {
         ...(raw.output_schema && typeof raw.output_schema === "object" && !Array.isArray(raw.output_schema) ? { output_schema: raw.output_schema as Record<string, unknown> } : prev?.output_schema ? { output_schema: prev.output_schema } : {}),
         mutates: raw.mutates === true,
         description: typeof raw.description === "string" ? raw.description : "",
+        ...(Array.isArray(raw.consumes) && raw.consumes.length > 0 ? { consumes: raw.consumes as Array<{ shape: string; binds: Record<string, string> }> } : prev?.consumes ? { consumes: prev.consumes } : {}),
         ...(selRef ? { bind_selection_ref: selRef } : {}),
         ...(mergedRefs.length > 0 ? { input_refs: mergedRefs } : {}),
         ...(originSelRef ? { origin_selection_ref: originSelRef } : {}),
@@ -412,9 +415,43 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
       : undefined;
   const cleanOutSchema = rawOutSchema ? (sanitizeSchemaForRegistration(rawOutSchema) as Record<string, unknown>) : undefined;
   const outputSchema = cleanOutSchema && JSON.stringify(cleanOutSchema).length <= 4096 ? cleanOutSchema : undefined;
+  let consumes: Array<{ shape: string; binds: Record<string, string> }> | undefined;
+  if (pointer.consumes !== undefined) {
+    if (!Array.isArray(pointer.consumes)) {
+      return { status: 422, body: { error: "consumes must be an array of { shape, binds } objects" } };
+    }
+    consumes = [];
+    for (const item of pointer.consumes) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return { status: 422, body: { error: "each consumes entry must be an object with shape and binds" } };
+      }
+      const itemObj = item as Record<string, unknown>;
+      if (typeof itemObj.shape !== "string" || itemObj.shape.trim().length === 0) {
+        return { status: 422, body: { error: "consumes entry shape must be a non-empty string" } };
+      }
+      if (!itemObj.binds || typeof itemObj.binds !== "object" || Array.isArray(itemObj.binds)) {
+        return { status: 422, body: { error: "consumes entry binds must be an object" } };
+      }
+      const rawBinds = itemObj.binds as Record<string, unknown>;
+      const bindsEntries = Object.entries(rawBinds);
+      if (bindsEntries.length === 0) {
+        return { status: 422, body: { error: "consumes entry binds must be non-empty" } };
+      }
+      const binds: Record<string, string> = {};
+      for (const [k, v] of bindsEntries) {
+        if (!k || typeof v !== "string" || v.length === 0) {
+          return { status: 422, body: { error: "consumes entry binds must map non-empty string keys to non-empty string values" } };
+        }
+        binds[k] = v;
+      }
+      consumes.push({ shape: itemObj.shape.trim(), binds });
+    }
+    if (consumes.length === 0) consumes = undefined;
+  }
   const entry: BoundShape = {
     shape_name: name, answer_shape: ans, target, driver_spec: spec, input_schema: inputSchema,
     ...(outputSchema ? { output_schema: outputSchema } : {}),
+    ...(consumes ? { consumes } : {}),
     mutates: spec.mutates === true,
     description: typeof pointer.description === "string" ? stripPlacementAddresses(pointer.description) : `Bound ${name} (-> ${ans})`,
     ...(bindSelRef ? { bind_selection_ref: bindSelRef } : {}),
@@ -428,7 +465,7 @@ export async function bindShape(pointer: Record<string, unknown>): Promise<{ sta
   boundShapes.set(name, entry);
   if (!entry.mutates) observedTargets.add(target);
   const registered = await registerWithDiscovery();
-  return { status: 200, body: { shape: "boundShape", shape_name: name, answer_shape: ans, target, mutates: entry.mutates, registered, ...(outputSchema ? { output_schema: outputSchema } : {}) } };
+  return { status: 200, body: { shape: "boundShape", shape_name: name, answer_shape: ans, target, mutates: entry.mutates, registered, ...(outputSchema ? { output_schema: outputSchema } : {}), ...(entry.consumes ? { consumes: entry.consumes } : {}) } };
 }
 
 export async function executeBoundShape(name: string, pointer: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
