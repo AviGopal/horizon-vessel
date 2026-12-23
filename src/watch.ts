@@ -10,7 +10,7 @@ import { graduatedResolvers } from "./graduated/index";
 
 type Row = Record<string, unknown> & { id: string; seq: number; shape: string };
 const SKIP_PORTS = new Set([22, 6379, 8000]);
-const VOLATILE_KEYS = new Set(["timestamp", "generated_at", "fetched_at", "server_time", "request_id", "cf_ray", "lastheartbeat", "heartbeat", "since", "success", "invalid", "revoked", "expired", "unknown"]);
+const VOLATILE_KEYS = new Set(["timestamp", "generated_at", "fetched_at", "server_time", "request_id", "cf_ray", "lastheartbeat", "heartbeat", "since", "success", "invalid", "revoked", "expired", "unknown", "uptime"]);
 const NON_DELIVERABLE_WALK_SHAPES = new Set(["hop", "selection", "failure", "horizonObservation", "gap", "gapObservation", "outcome", "exposure"]);
 
 export const lastObservedDigests = new Map<string, string>();
