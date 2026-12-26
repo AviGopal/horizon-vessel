@@ -64,7 +64,11 @@ function cleanPathSlug(raw: string): string {
     .slice(0, 20);
 }
 
-export function candidateNamesFor(target: string, pathHint?: string): { candidate_shape_name: string; candidate_answer_shape: string } {
+export function candidateNamesFor(
+  target: string,
+  pathHint?: string,
+  argsHint?: string[],
+): { candidate_shape_name: string; candidate_answer_shape: string } {
   const loopHttp = target.match(/^(?:https?|tcp):\/\/127\.0\.0\.1:(\d+)(\/[^?#]*)?/);
   if (loopHttp) {
     const port = loopHttp[1]!;
@@ -88,11 +92,17 @@ export function candidateNamesFor(target: string, pathHint?: string): { candidat
     const s = [hostSlug, pathSlug].filter(Boolean).join("_").replace(/^_+|_+$/g, "").slice(0, 42) || "target";
     return { candidate_shape_name: `hz_${s}`, candidate_answer_shape: `hz_${s}Out` };
   }
-  const s = target
+  const base = target
     .replace(/^\/.*\//, "cli_")
     .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 28) || "target";
+    .replace(/^_+|_+$/g, "");
+  const argTokens = (argsHint ?? [])
+    .map((a) => String(a).trim())
+    .filter((a) => a.length > 0 && a !== "--help" && !/^[{<].*[}>]$/.test(a))
+    .map((a) => a.replace(/^--?/, "").replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, ""))
+    .filter((a) => a.length > 0);
+  const combined = [base, ...argTokens].filter(Boolean).join("_").replace(/^_+|_+$/g, "");
+  const s = combined.slice(0, 42) || "target";
   return { candidate_shape_name: `hz_${s}`, candidate_answer_shape: `hz_${s}Out` };
 }
 

@@ -54,7 +54,8 @@ export async function executeDriver(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const kind = inferKind(target, spec.kind);
   const format = spec.response_format ?? (kind === "http" ? "json" : "text");
-  const names = candidateNamesFor(target, spec.path_template ?? spec.path);
+  const cliArgvHint = kind === "cli" ? (Array.isArray(spec.argv_template) ? spec.argv_template : Array.isArray(spec.args) ? spec.args : undefined) : undefined;
+  const names = candidateNamesFor(target, spec.path_template ?? spec.path, cliArgvHint);
   const normalizedSpec: DriverSpec = { ...spec, kind, response_format: format };
 
   if (spec.mutates === true && !allowMutate) {
